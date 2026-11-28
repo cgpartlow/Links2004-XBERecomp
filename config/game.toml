@@ -382,6 +382,17 @@ call = "GrassMeshesFull"
 at = 0x0006F3AD
 call = "LogHeapFull"
 
+# the game's main heap (OUTBACK, HeapSizes.lua) made bigger as the heaps are sized, src/game/hooks.cpp
+[[hook]]
+at = 0x00034812
+call = "GrowGameHeap"
+
+# downloadable courses (T:\$C\...) opened without the per-console signature check of their ContentMeta.xbx; the
+# SHA-1 of each file is still checked, src/game/hooks.cpp
+[[hook]]
+at = 0x0003CA5D
+call = "AcceptDownloadedContent"
+
 # PC GRAPHICS > SKIP INTRO, src/game/pc_graphics.cpp: the boot goes past the legal screens and its movies, from the
 # start to the loading screen and from there to PRESS START, with the intro marked as played
 [[hook]]

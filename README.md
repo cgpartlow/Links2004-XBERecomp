@@ -75,7 +75,8 @@ Features still being tried out are under **Options > Graphics > EXPERIMENTAL**.
 - **Ultrawide**: On a display wider than 16:9 (21:9, 32:9), the course fills the screen and shows more at the sides, with the HUD at the screen's edges. The menus and movies stay 16:9 in the middle, with black either side, as the menus' art was not made to be seen past 16:9. Set `ultrawide = false` in the settings file for 16:9 with black bars instead.
 - **Shader Cache**: Shaders are compiled once and kept in `shader_cache` beside the exe, so a scene only stutters the first time it is seen, not every time the game starts. The release also comes with `shaders.list`, a list of the shaders a full play session needs (how each is made, not the shaders themselves, so it holds nothing of the game's). On start, the ones your cache lacks are compiled in the background while the game boots, so even the first round's flyover plays smoothly. The list grows as you play and new shaders turn up.
 - **No Pop-In on Distant Hills**: Fixes an original game bug where whole hillsides of trees could suddenly appear as the camera turned, most noticeably during a hole's flyover.
-- **Higher Frame Rates**: Rounds run past the Xbox's 30 FPS, with aiming, the camera and D-pad aiming kept at the original speed.
+- **Clean Golfer Shadows**: The golfer's own shadows fall smoothly across their clothes, without dark blocks that flicker as they move.
+- **Higher Frame Rates**: Rounds run past the Xbox's 30 FPS, with aiming, the camera and D-pad aiming kept at the original speed. As on the Xbox, the putting line hides while you move the aim marker.
 - **Widescreen Menu Backgrounds**: The PC GRAPHICS and EXPERIMENTAL screens have the Graphics menu's widescreen bars during a round.
 - **Texture Replacement**: Replaces the game's textures with `.dds` or `.png` images in the `textures\replacement` folder beside the exe.
 - **Texture Dumping**: Saves every texture the game uses into `textures\dumps` beside the exe, as PNG or DDS.
@@ -93,7 +94,11 @@ Features still being tried out are under **Options > Graphics > EXPERIMENTAL**.
 - **Steam**: Steam Input can interfere with the controls if Steam is open in desktop mode and the game hasn't been added to Steam.
 - **Quit from the Main Menu**: B on the main menu asks "Are you sure you want to quit?" and closes the game on YES.
 
+### Downloadable Courses
+- **Xbox Live Content**: The courses once sold on Xbox Live (Kapalua Plantation, Gallery Golf Club and O.M. Directors Cut) work if you have them. Put your downloaded content anywhere in the `assets` folder, such as a content installer disc's files or a `TDATA\4d53005d\$c` folder copied off a console. Each time the game starts, it finds every course folder (named `4d53005d0000000x`, with a `contentmeta.xbx` inside) and puts any that are missing into `hdd\E\TDATA\4d53005d\$c`. The files are hard linked when `assets` and the game are on the same drive, so they take no extra space, and copied otherwise. Content from any console works, signed or not, but the files must be unchanged, because the game checks each one against the hashes in its `contentmeta.xbx`. The courses are not included with the port.
+
 ### Miscellaneous
+- **Long Play Sessions**: The game's main memory heap is 16 MB instead of the Xbox's 7 MB. After a few hours of play it no longer runs out of room and restarts the game, which happened most often as a new career event began.
 - **Boot Splash**: Place a `splash.png` (or `.bmp`) beside the exe to display a splash screen at launch.
 
 ## Settings
@@ -163,8 +168,8 @@ Install [Visual Studio 2022](https://visualstudio.microsoft.com/downloads/) and 
 Run `release.bat`, which needs [7-Zip](https://www.7-zip.org). It writes `Links2004-XBERecomp.zip`, containing the executable, the bundled compiler, an empty `assets` folder and, if you have played with this build, the `shaders.list` from beside the exe. It contains no game files and no game code. To give a release the most complete `shaders.list`, play through the menus and a few holes on a few courses before running it.
 
 ## Repository Layout
-- `src/game`: the hooks that replace or patch the game's functions: the PC GRAPHICS and EXPERIMENTAL menus, the string table and button prompts (`pc_graphics.cpp`), the round's frame rate, aiming, detail, grass, field of view and SKIP INTRO (`course.cpp`), and typing a name (`name_entry.cpp`).
-- `src/common`: the game's description for the runtime, the custom soundtrack support, the UI upscaler (`ui_upscale.cpp`, with `zip_read.cpp` for the game's packs) the Direct Connect window (`direct_connect.cpp`), the keyboard and mouse controls (`pc_controls.cpp`), the mouse in the game's menus (`menu_mouse.cpp`), the quick menu (`quick_menu.cpp`) and the font they share (`ui_font.cpp`).
+- `src/game`: the hooks that replace or patch the game's functions: the PC GRAPHICS and EXPERIMENTAL menus, the string table and button prompts (`pc_graphics.cpp`), the round's frame rate, aiming, detail, grass, field of view and SKIP INTRO (`course.cpp`), typing a name (`name_entry.cpp`), and the game's start-up, memory and downloadable content (`hooks.cpp`).
+- `src/common`: the game's description for the runtime, the custom soundtrack support, the UI upscaler (`ui_upscale.cpp`, with `zip_read.cpp` for the game's packs) the Direct Connect window (`direct_connect.cpp`), the keyboard and mouse controls (`pc_controls.cpp`), the mouse in the game's menus (`menu_mouse.cpp`), the quick menu (`quick_menu.cpp`), the font they share (`ui_font.cpp`) and the downloadable courses from assets (`dlc.cpp`).
 - `config/game.toml`: the recompiler's config, with function and data addresses in the game's executable.
 - `sdk`: the Xbox XBE Recomp recompiler and runtime, with the changes this port needed, among them the shader cache and precompile list (`sdk/runtime/gpu/shader_warm.cpp`).
 

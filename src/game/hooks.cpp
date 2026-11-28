@@ -160,7 +160,7 @@ void LogHeapFull(X86Context& ctx, uint8_t* base) {
     // is at +70 and its end at +7C. A block whose first dword is in the image is usually an object (its vtable).
     struct Group { uint32_t count = 0, bytes = 0, first = 0; };
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, Group> groups;
-    uint32_t end = r32(heap + 0x7C), used = 0, used_bytes = 0, free_bytes = 0;
+    uint32_t end = r32(heap + 0x7C), used = 0, used_bytes = 0, free_bytes = 0, largest_free = 0;
     uint32_t blk = r32(heap + 0x70);
     for (int n = 0; blk && blk < end && n < 20000; n++) {
         uint32_t next = r32(blk + 4), size = r32(blk + 8);
@@ -177,11 +177,13 @@ void LogHeapFull(X86Context& ctx, uint8_t* base) {
             used_bytes += size;
         } else if (next > blk) {
             free_bytes += next - blk;
+            largest_free = std::max(largest_free, next - blk);
         }
         if (next <= blk) break;
         blk = next;
     }
-    LOGR("heap:   %u blocks in use, %u bytes; about %u bytes free", used, used_bytes, free_bytes);
+    LOGR("heap:   %u blocks in use, %u bytes; about %u bytes free, the largest free block about %u bytes", used,
+         used_bytes, free_bytes, largest_free);
     std::vector<std::pair<std::tuple<uint32_t, uint32_t, uint32_t>, Group>> sorted(groups.begin(), groups.end());
     std::sort(sorted.begin(), sorted.end(), [](auto& x, auto& y) { return x.second.bytes > y.second.bytes; });
     for (size_t i = 0; i < sorted.size() && i < 40; i++) {
@@ -192,6 +194,42 @@ void LogHeapFull(X86Context& ctx, uint8_t* base) {
 }
 
 // ---- start-up ----
+// The game's heaps are sized by HeapSizes.lua (GameLuaFiles.res), in megabytes: OUTBACK, the engine's main heap, is 7.
+// 0x34812 in the heap set-up (0x346xx): one heap's size just worked out (eax, bytes), its number at [ebp - 0x5C] (its
+// name from the table at 0x4299F8: 3 is OUTBACK). Each course's paging buffer, 2 to 2.3 MB in one block, comes from
+// OUTBACK when a round loads; after a few hours of play the heap holds 4.5 MB free but in pieces no bigger than 1 to
+// 2 MB, and the game reboots through its out of memory handler (LogHeapFull above), typically as a career event
+// starts. OUTBACK is given kOutbackBytes instead: the console's 64 MB held the game to 7, a PC need not.
+void GrowGameHeap(X86Context& ctx, uint8_t*) {
+    constexpr uint32_t kOutback = 3, kOutbackBytes = 16u << 20;
+    if (::kernel::R32(ctx.ebp - 0x5C) != kOutback || ctx.eax >= kOutbackBytes) return;
+    LOGR("heap: OUTBACK, the game's main heap, is %u MB instead of %.2f MB", kOutbackBytes >> 20,
+         double(ctx.eax) / (1 << 20));
+    ctx.eax = kOutbackBytes;
+}
+
+// ---- downloadable content ----
+// The Xbox Live courses sit in T:\$C\<offering id>\ (hdd\E\TDATA\4d53005d\$c\...); the menus find them with
+// XFindFirstContent (0x25AD42, from 0x8214E) and a round opens one through XLoadContentSignatures (0x3CB7F ->
+// 0x3CA17), which reads its ContentMeta.xbx with 0x3C875. Asked to verify (the push 1 at 0x3CA5B), 0x3C875 checks
+// the header's first 20 bytes against an HMAC-SHA1 keyed by HMAC(XboxHDKey, title id) (0x3C790, 0x3C771): the key
+// of the one console the content was installed or re-signed on, which no copy matches here. 0x3CA5D, just after
+// that push: the argument becomes 0. The rest still holds: the header's SHA-1 of its file table (0x3CB49) and each
+// file's SHA-1 against that table as the course loads (0x1EF00A..0x1EF0AA, XCalculateSignature flag 2, no key).
+void AcceptDownloadedContent(X86Context& ctx, uint8_t*) {
+    if (::kernel::R32(ctx.esp) == 0) return;
+    ::kernel::W32(ctx.esp, 0);
+    char path[128] = {};
+    if (uint32_t name = ::kernel::R32(ctx.ebp + 0x7C)) {
+        const char* text = static_cast<const char*>(::kernel::HostPtr(name));
+        for (size_t i = 0; i + 1 < sizeof(path) && text[i]; i++) path[i] = text[i];
+    }
+    static std::map<std::string, bool> logged;
+    if (!logged.emplace(path, true).second) return;
+    LOGR("content: %s opened without its console signature check (it is signed for the console it was installed on)",
+         path);
+}
+
 // XAPI's media check (0x3BDDB, called by its process start-up 0x3BFB5 at 0x3C00C). Links' certificate allows only
 // an original Xbox DVD, so XAPI authenticates the disc with six SCSI pass-through commands (IOCTL 0x4D014). They
 // fail here, and start-up then asks to return to the dashboard (0x3BCBF), which the runtime refuses, so the game

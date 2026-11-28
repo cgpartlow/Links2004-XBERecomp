@@ -113,9 +113,9 @@ void ScaleLodDistance(X86Context&, uint8_t*) {
     WriteFloat(kLodScale, k);
     float dt = FrameTime();
     WriteFloat(kLodFadeRate, links::g_original_fps || !(dt > 0.0f) ? 1.0f : std::min(dt * 30.0f, 3.0f));
-    static float logged_range = -1.0f;
-    if (range != logged_range) {
-        logged_range = range;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
         LOGR("lod: the hole's RangeMultiplier is %.2f, detail distance multiplier %.3f, LOD DISTANCE %u%% makes it %.3f",
              range, game, links::g_lod_percent, k);
     }
@@ -242,7 +242,7 @@ bool SkipBootMovies(X86Context& ctx, uint8_t*) {
 // the aim marker's turn (0x208B40) and move (0x208AA0) once a frame while held: thiscall (event, direction), ret 8,
 // the event's state at +0x10 (1 pressed, 2 held, else released). Each call steps the marker by an amount that grows
 // with how long the button has been held (by the game clock), so a frame is a step. Held calls go through at the
-// Xbox's rate, one per 1/30 s of game time, and the rest return at once; presses and releases always go through.
+// Xbox's rate, one per 1/30 s of game time, and the rest step by nothing; presses and releases always go through.
 namespace {
 float g_dpad_time[2];  // game time held since the last step went through: move, turn
 
@@ -257,8 +257,6 @@ bool DpadStep(X86Context& ctx, int which) {
     constexpr float kStep = 1.0f / 30.0f;
     g_dpad_time[which] += FrameTime();
     if (g_dpad_time[which] + 0.0005f < kStep) {
-        static int logged = 0;
-        if (logged++ < 3) LOGR("aim: D-pad %s held, a step waits (frame %.4f s)", which ? "turn" : "move", FrameTime());
         return false;
     }
     g_dpad_time[which] = std::min(g_dpad_time[which] - kStep, kStep);
@@ -267,14 +265,31 @@ bool DpadStep(X86Context& ctx, int which) {
 }  // namespace
 
 // The aim state's thunks 0x215F10 and 0x215F20 jump to them, and the recompiler folds each body into its thunk, so the
-// overrides go on the thunks (same arguments: the jump leaves the stack as the call made it).
+// overrides go on the thunks (same arguments: the jump leaves the stack as the call made it; the thunk's this + 0x10,
+// plus 0x9AA8, is the aim's).
+// A call held back still goes through, as a step of nothing: the step is the time since the button went down (the
+// aim's +0x138 for a move, +0x13C for a turn, against the game clock 0x42AD34 +0x18), so for that call the button
+// is made to have just gone down, and put back after. The call is what tells the aim it is moving: on the green the
+// putting line hides while the marker moves, and with calls held back it came back on the frames between steps,
+// flickering, where on the Xbox, a call every frame, it stays hidden until the marker stops.
+namespace {
+void StepOfNothing(X86Context& ctx, uint8_t* base, uint32_t start_offset,
+                   void (*call)(X86Context&, uint8_t*)) {
+    uint32_t aim = ::kernel::R32(ctx.ecx + 0x10) + 0x9AA8, clock = ::kernel::R32(0x0042AD34);
+    if (!clock || aim < 0x10000) return call(ctx, base);
+    uint32_t start = ::kernel::R32(aim + start_offset);
+    ::kernel::W32(aim + start_offset, ::kernel::R32(clock + 0x18));
+    call(ctx, base);
+    ::kernel::W32(aim + start_offset, start);
+}
+}  // namespace
 X86_EXTERN_FUNC(__imp__sub_00215F10);
 X86_FUNC(sub_00215F10) {
     if (DpadStep(ctx, 0)) return __imp__sub_00215F10(ctx, base);
-    ::kernel::Return(ctx, 0, 2);
+    StepOfNothing(ctx, base, 0x138, __imp__sub_00215F10);
 }
 X86_EXTERN_FUNC(__imp__sub_00215F20);
 X86_FUNC(sub_00215F20) {
     if (DpadStep(ctx, 1)) return __imp__sub_00215F20(ctx, base);
-    ::kernel::Return(ctx, 0, 2);
+    StepOfNothing(ctx, base, 0x13C, __imp__sub_00215F20);
 }

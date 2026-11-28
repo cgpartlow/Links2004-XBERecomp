@@ -10,6 +10,7 @@
 
 namespace links {
 void StartSoundtracks(void* hwnd);  // soundtracks.cpp: music from the soundtracks folder, for the game's custom soundtracks
+void InstallDownloadedContent();    // dlc.cpp: downloadable courses from the assets folder onto the hard disk
 extern bool g_fps_counter;          // pc_graphics.cpp: PC GRAPHICS > FPS COUNTER
 extern bool g_original_fps;         // pc_graphics.cpp: PC GRAPHICS > FRAME RATE: ORIGINAL (rounds at 30 FPS)
 extern uint32_t g_lod_percent;      // pc_graphics.cpp: PC GRAPHICS > LOD DISTANCE, percent of the game's
@@ -25,8 +26,10 @@ void Ui(double fps) {
     DrawQuickMenu();
 }
 
-// the game window is up: the port's windows' font before the renderer builds the font atlas, then the soundtracks
+// the game window is up, before the boot: downloadable courses from assets, the port's windows' font before the
+// renderer builds the font atlas, then the soundtracks
 void Window(void* hwnd) {
+    InstallDownloadedContent();
     LoadUiFont();
     StartSoundtracks(hwnd);
 }

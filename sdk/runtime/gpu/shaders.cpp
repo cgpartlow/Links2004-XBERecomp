@@ -382,12 +382,17 @@ std::string DotInput(uint32_t map, uint32_t src) {
 }
 
 // stage i's coordinates as the title wrote them, over 0..1. The console draws half a pixel right and down of the
-// host unless a program writes positions raw: a render target is read where the console's offset puts it
+// host unless a program writes positions raw: a render target is read where the console's offset puts it. The step
+// is a screen pixel measured with ddx and ddy, right only for a read lined up with the screen. A shadow buffer is
+// projected from the light, where those measure how fast its coordinates slide across the surface: on a character's
+// side to the light (Links 2004: the golfer's legs) that is many texels, different on each triangle, and the reads
+// moved that far found the surface's own depth nearer the light, dark facets that changed as it moved. Its offset
+// is half a console texel of its own, too small to see, so a shadow read takes none.
 std::string TexUv(const TexInfo& t, int i, const std::string& uv) {
     std::string n = "(" + uv + ")";
     if (t.rect) n += F(" / texsize[%d].xy", i);
     n += F(" + texsize[%d].zw", i);
-    if (!(t.flags & kTexTarget)) return n;
+    if (!(t.flags & kTexTarget) || t.shadow) return n;
     std::string step = "ddx(" + n + ") + ddy(" + n + ") * stipscale.w";
     return n + F(" + rtshift[%d] * (", i) + step + ")";
 }
