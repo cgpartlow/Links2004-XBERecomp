@@ -135,7 +135,7 @@ Settings are kept in `settings.toml` beside the exe. It is written on the first 
 ## System Requirements
 ### Minimum
 - **OS**: Windows 10 64-bit
-- **CPU** with support for SSE4.2 and POPCNT (x86-64-v2)
+- **CPU**: Intel Core i3, i5 or i7 (first generation, 2008) or AMD FX (2011), or anything newer
 - **GPU** with support for Direct3D 12
 
 ## Building
