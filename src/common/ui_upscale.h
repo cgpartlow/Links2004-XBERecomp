@@ -1,5 +1,5 @@
 #pragma once
-// EXPERIMENTAL > BUILD UPSCALED UI: the menus', HUD's and fonts' textures upscaled 4x with Real-ESRGAN on this PC, from
+// PC GRAPHICS > BUILD UPSCALED UI: the menus', HUD's and fonts' textures upscaled 4x with Real-ESRGAN on this PC, from
 // the player's own copy of the game, into textures\generated\ui\ (the runtime's generated texture pack). Nothing of
 // the game's is shipped: the tool reads GuiPackages\*.ruirr where the game is, and downloads the upscaler itself.
 namespace links {

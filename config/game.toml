@@ -373,6 +373,14 @@ on_true = 0x0014E4AF
 at = 0x0014E462
 call = "GrassMeshesFull"
 
+[[hook]]
+at = 0x00171A34
+call = "GrassDrawsBegin"
+
+[[hook]]
+at = 0x00171A8E
+call = "GrassDrawsEnd"
+
 # argument locations in API order for functions a link time code generated library compiled with another
 # convention: a register (eax ebx ecx edx esi edi ebp) or "stack" for the next stack slot, which the callee pops
 [abi]

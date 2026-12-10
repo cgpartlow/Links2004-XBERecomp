@@ -9,9 +9,11 @@
 #include <cstdint>
 #include <cstring>
 
+#include "common/upscaler.h"
 #include "core/log.h"
 #include "game/pc_graphics.h"
 #include "kernel/kernel.h"
+#include "xdk/d3d8.h"
 #include "xdk/hle.h"
 
 // The round's main loop (0x1F04E0) updates and draws, then waits until two vertical blanks have passed since the
@@ -129,16 +131,81 @@ void ScaleLodDistance(X86Context&, uint8_t*) {
 // such a node is outside then turns on the camera's angle, not on where it is: as a hole's flyover turns, a node under
 // which a whole hillside of trees lies flips from outside to inside, and the hillside appears at once. A box with min
 // past max is taken as partly inside, so the nodes under it are tested on their own boxes.
+// While ray tracing runs, a node is only outside when it lies further than links::RayCullMargin() beyond a plane (the
+// planes are 16 bytes each, a b c d, inside where a x + b y + c z + d is positive; per plane the game takes d at the
+// box's min corner and the box's size along the normal, 0x153B20, as here): the rays meet only what the game draws,
+// and the trees and the crowd's stands just outside the view cast shadows into it. With RAY TRACED SHADOWS the box is
+// tested as its shadow stretches it too (links::RaySun): swept away from the sun as far as a shadow from its top can
+// fall, its height (at least a tall tree's) plus some for ground lower than its foot, over the sun's height
+// (kTallestCaster, kShadowSlack, kLowSun, kLongestShadow). A tree off to the side whose shadow crosses the view is
+// kept; one whose shadow falls away from it, or behind the camera, is left out as the game would. What is drawn outside the view is clipped away, but streamed
+// out for the rays all the same.
+namespace {
+float F32(uint32_t va) {
+    uint32_t raw = ::kernel::R32(va);
+    float f;
+    std::memcpy(&f, &raw, 4);
+    return f;
+}
+}  // namespace
+// A node's box holds its ground, not always what stands on it: the trees are objects listed under the node (0x14F1F0
+// walks them), and the box can be as low as the ground's bumps. So a box is taken to cast from at least the height of
+// a tall tree above its foot.
+constexpr float kTallestCaster = 100.0f;   // feet
+constexpr float kShadowSlack = 40.0f;      // feet: the ground a shadow lands on may lie this much below a box's foot
+constexpr float kLowSun = 0.087f;          // the sine of 5 degrees: the lowest sun a shadow's length is taken at
+constexpr float kLongestShadow = 2000.0f;  // feet
 X86_EXTERN_FUNC(__imp__sub_0014EB00);
 X86_FUNC(sub_0014EB00) {
     uint32_t box = ::kernel::R32(ctx.esp + 0x0C);
-    float lo, hi;
+    float lo[3], hi[3];
     bool empty = false;
-    for (uint32_t i = 0; i < 3 && !empty; i++) {
-        uint32_t a = ::kernel::R32(box + 4 * i), b = ::kernel::R32(box + 0x0C + 4 * i);
-        std::memcpy(&lo, &a, 4);
-        std::memcpy(&hi, &b, 4);
-        empty = !(lo <= hi);
+    for (uint32_t i = 0; i < 3; i++) {
+        lo[i] = F32(box + 4 * i);
+        hi[i] = F32(box + 0x0C + 4 * i);
+        empty = empty || !(lo[i] <= hi[i]);
+    }
+    float margin = links::RayCullMargin();
+    if (!empty && margin > 0.0f) {
+        uint32_t planes = ::kernel::R32(ctx.esp + 4);
+        int32_t count = int32_t(::kernel::R32(ctx.esp + 8));
+        // how far the box's shadow may stretch away from the sun (0 without RAY TRACED SHADOWS)
+        float sun[3] = {}, sweep = 0.0f;
+        bool shadows = links::RaySun(sun);
+        if (shadows)
+            sweep = std::min((std::max(hi[2] - lo[2], kTallestCaster) + kShadowSlack) / std::max(sun[2], kLowSun),
+                             kLongestShadow);
+        static float told = 0.0f;
+        static bool told_shadows = false;
+        if (told != margin || told_shadows != shadows) {
+            told = margin;
+            told_shadows = shadows;
+            if (shadows)
+                LOGR("cull: ray tracing: the course's parts are drawn out to %.0f feet beyond the camera's view, and "
+                     "wherever their shadows reach into it (the sun %.0f degrees up)",
+                     margin, double(std::asin(std::min(sun[2], 1.0f)) * 57.29578f));
+            else
+                LOGR("cull: ray tracing: the course's parts are drawn out to %.0f feet beyond the camera's view", margin);
+        }
+        int result = 1;
+        for (int32_t p = 0; p < count; p++) {
+            uint32_t at = planes + uint32_t(p) * 16;
+            float a = F32(at), b = F32(at + 4), c = F32(at + 8), d = F32(at + 12);
+            float dist = a * lo[0] + b * lo[1] + c * lo[2] + d;
+            float size = std::fabs(a) * (hi[0] - lo[0]) + std::fabs(b) * (hi[1] - lo[1]) + std::fabs(c) * (hi[2] - lo[2]);
+            if (dist > size) continue;  // inside this plane, as the game takes it
+            float len = std::sqrt(a * a + b * b + c * c);
+            // the shadow, from sun to ground, goes along minus the sun's direction: it nears the plane's inside by
+            // that much of the normal (the normal unnormalised, as the plane's distances are)
+            float toward = -(a * sun[0] + b * sun[1] + c * sun[2]);
+            if (dist + size + sweep * std::max(toward, 0.0f) < -margin * len) {
+                result = -1;
+                break;
+            }
+            result = 0;
+        }
+        ::kernel::Return(ctx, uint32_t(result), 0);
+        return;
     }
     if (!empty) return __imp__sub_0014EB00(ctx, base);
     static bool logged = false;
@@ -149,6 +216,45 @@ X86_FUNC(sub_0014EB00) {
     ::kernel::Return(ctx, 0, 0);
 }
 
+// Each object the nodes hold is then tested on its own, by its bounding sphere: 0x14EA80, cdecl (planes, count,
+// sphere: centre x y z, radius), -1 outside, 0 partly inside, 1 inside; each plane's distance to the centre (0x153B00)
+// against the radius. The meshes are tested again as they are drawn (0x17FD40, against the planes at 0x498C48, through
+// 0x14EB90), so a tree whose node is kept still drops out as soon as its sphere leaves the view. While ray tracing runs
+// the sphere gets the same margin and, with RAY TRACED SHADOWS, the same sweep away from the sun as the nodes' boxes:
+// as far as a shadow from the sphere's top falls (its diameter, plus kShadowSlack, over the sun's height).
+X86_EXTERN_FUNC(__imp__sub_0014EA80);
+X86_FUNC(sub_0014EA80) {
+    float margin = links::RayCullMargin();
+    if (!(margin > 0.0f)) return __imp__sub_0014EA80(ctx, base);
+    uint32_t planes = ::kernel::R32(ctx.esp + 4);
+    int32_t count = int32_t(::kernel::R32(ctx.esp + 8));
+    uint32_t sphere = ::kernel::R32(ctx.esp + 0x0C);
+    float c[3] = {F32(sphere), F32(sphere + 4), F32(sphere + 8)}, r = F32(sphere + 0x0C);
+    float sun[3] = {}, sweep = 0.0f;
+    if (links::RaySun(sun))
+        sweep = std::min((2.0f * std::max(r, 0.0f) + kShadowSlack) / std::max(sun[2], kLowSun), kLongestShadow);
+    int result = 1;
+    for (int32_t p = 0; p < count; p++) {
+        uint32_t at = planes + uint32_t(p) * 16;
+        float a = F32(at), b = F32(at + 4), cz = F32(at + 8), d = F32(at + 12);
+        float dist = a * c[0] + b * c[1] + cz * c[2] + d;
+        if (dist - r >= 0.0f) continue;  // inside this plane, as the game takes it
+        float len = std::sqrt(a * a + b * b + cz * cz);
+        float toward = -(a * sun[0] + b * sun[1] + cz * sun[2]);
+        if (dist + r + sweep * std::max(toward, 0.0f) < -margin * len) {
+            result = -1;
+            break;
+        }
+        result = 0;
+    }
+    static bool told = false;
+    if (!told) {
+        told = true;
+        LOGR("cull: ray tracing: the course's objects (trees, by their spheres) get the same margin and shadow reach");
+    }
+    ::kernel::Return(ctx, uint32_t(result), 0);
+}
+
 // The 3D grass (the "VolumeGrass" pass, 0x171730): each frame the terrain's triangles inside a sphere are gathered
 // (the gatherer at 0x14BB60, its triangle test 0x14DEF0) and drawn again in the grass material's own way. The sphere
 // lies ahead of the camera: its centre is the camera's position plus its direction times 27 and its radius 27 (both
@@ -156,16 +262,20 @@ X86_FUNC(sub_0014EB00) {
 // reads (0x171962, 0x1719DF) ScaleGrassSphere makes xmm0 27 times GRASS DISTANCE: the sphere reaches that much further.
 // The gatherer keeps its indices in one index buffer made at boot (0x14BB20: 0x1B58 bytes, 3500 indices) and stops
 // at 0xDA9 of them (0x14E4A3); a bigger sphere holds up to the square of GRASS DISTANCE as many triangles. The buffer
-// is made for the largest choice (GrowGrassIndices) and the stop moves with it (GrassIndexRoom). It also holds up to
-// 31 meshes (0x14E462: the terrain pieces the triangles come from), which cannot grow: GrassMeshesFull logs reaching
-// it, past which the grass leaves out the pieces it could not hold.
+// is made for the largest choice (GrowGrassIndices) and the stop moves with it (GrassIndexRoom; the grass draws each
+// piece's indices with a 32 bit count, 0x170830, so more than 65535 of them is fine). It also holds up to 31 meshes
+// (0x14E462: the terrain pieces the triangles come from, in a fixed array inside the gatherer on the pass's stack),
+// which cannot grow: GrassMeshesFull logs reaching it, past which the grass leaves out the pieces it could not hold.
+// EXTREME (5X) reaches about 270 units ahead; if the log shows the pieces or the indices running out there, the far
+// grass is patchy, and the step below is the furthest that stays whole.
 namespace {
 constexpr uint32_t kGrassIndexBytes = 0x1B58;  // the game's buffer, 3500 indices
-constexpr uint32_t kGrassIndexScale = 9;       // the area of the largest GRASS DISTANCE, 3X
+constexpr uint32_t kGrassIndexScale = 25;      // the area of the largest GRASS DISTANCE, 5X
+constexpr uint32_t kGrassMaxPercent = 500;
 }  // namespace
 void ScaleGrassSphere(X86Context& ctx, uint8_t*) {
     if (links::g_grass_percent != 100)
-        ctx.xmm[0].f[0] *= float(std::clamp(links::g_grass_percent, 50u, 300u)) / 100.0f;
+        ctx.xmm[0].f[0] *= float(std::clamp(links::g_grass_percent, 50u, kGrassMaxPercent)) / 100.0f;
 }
 
 // 0x14BB2D, the call making the gatherer's index buffer: [esp] its size in bytes
@@ -179,7 +289,27 @@ void GrowGrassIndices(X86Context& ctx, uint8_t*) {
 // (0x14E4AF) while the bigger buffer has room; false leaves the game's own stop at 0xDA9
 bool GrassIndexRoom(X86Context& ctx, uint8_t*) {
     if (links::g_grass_percent == 100) return false;
-    return ::kernel::R32(ctx.esi + 0x1A0) + 3 <= kGrassIndexBytes * kGrassIndexScale / 2;
+    if (::kernel::R32(ctx.esi + 0x1A0) + 3 <= kGrassIndexBytes * kGrassIndexScale / 2) return true;
+    static int logged = 0;
+    if (logged < 5) {
+        logged++;
+        LOGR("grass: the gatherer's indices are full (%u, GRASS DISTANCE %u%%): the far grass leaves out triangles",
+             ::kernel::R32(ctx.esi + 0x1A0), links::g_grass_percent);
+    }
+    return false;
+}
+
+// The pass's draws (0x171A34 to 0x171A8E: for each gathered piece, its material set, 0x170600 and 0x170760, the draw,
+// 0x170830, and the material undone, 0x170620) marked in the GPU state (State::title_mark 1), for the lighting
+// effects (common/upscaler.cpp: the ray traced ones leave the blades out, and give them no occlusion of their own).
+// The render thread takes the mark with each draw, as it does the rest of the state.
+void GrassDrawsBegin(X86Context&, uint8_t*) {
+    std::lock_guard lock(d3d::Lock());
+    d3d::State().title_mark = 1;
+}
+void GrassDrawsEnd(X86Context&, uint8_t*) {
+    std::lock_guard lock(d3d::Lock());
+    d3d::State().title_mark = 0;
 }
 
 // 0x14E462, before a new mesh's entry (esi the gatherer, its mesh count at +0x1C, at most 31)
@@ -240,56 +370,40 @@ bool SkipBootMovies(X86Context& ctx, uint8_t*) {
 
 // The D-pad, which aims before the shot (idlehuman.cm: COMMAND_AIM_TURNLEFT/RIGHT, MOVEFORWARD/BACKWARD), comes to
 // the aim marker's turn (0x208B40) and move (0x208AA0) once a frame while held: thiscall (event, direction), ret 8,
-// the event's state at +0x10 (1 pressed, 2 held, else released). Each call steps the marker by an amount that grows
-// with how long the button has been held (by the game clock), so a frame is a step. Held calls go through at the
-// Xbox's rate, one per 1/30 s of game time, and the rest step by nothing; presses and releases always go through.
-namespace {
-float g_dpad_time[2];  // game time held since the last step went through: move, turn
-
-// true when this call should step the marker
-bool DpadStep(X86Context& ctx, int which) {
-    uint32_t event = ::kernel::R32(ctx.esp + 4);
-    uint32_t state = event ? ::kernel::R32(event + 0x10) : 0;
-    if (links::g_original_fps || state != 2) {
-        g_dpad_time[which] = 0.0f;
-        return true;
-    }
-    constexpr float kStep = 1.0f / 30.0f;
-    g_dpad_time[which] += FrameTime();
-    if (g_dpad_time[which] + 0.0005f < kStep) {
-        return false;
-    }
-    g_dpad_time[which] = std::min(g_dpad_time[which] - kStep, kStep);
-    return true;
-}
-}  // namespace
-
-// The aim state's thunks 0x215F10 and 0x215F20 jump to them, and the recompiler folds each body into its thunk, so the
+// the event's state at +0x10 (1 pressed, 2 held, else released). Each call steps the marker by the direction ([esp +
+// 8], a float, +1 or -1) times an amount that grows with how long the button has been held, by the game clock (the
+// held time's share of its most, the aim's +0x138 for a move and +0x13C for a turn, scaled, plus a least step: 0x206C50
+// on the green, 0x208A00 off it). So a frame was a step, and the marker moved faster the higher the frame rate.
+// The aim's thunks 0x215F10 and 0x215F20 jump to them, and the recompiler folds each body into its thunk, so the
 // overrides go on the thunks (same arguments: the jump leaves the stack as the call made it; the thunk's this + 0x10,
 // plus 0x9AA8, is the aim's).
-// A call held back still goes through, as a step of nothing: the step is the time since the button went down (the
-// aim's +0x138 for a move, +0x13C for a turn, against the game clock 0x42AD34 +0x18), so for that call the button
-// is made to have just gone down, and put back after. The call is what tells the aim it is moving: on the green the
-// putting line hides while the marker moves, and with calls held back it came back on the frames between steps,
-// flickering, where on the Xbox, a call every frame, it stays hidden until the marker stops.
+// A held call's direction is scaled by the frame's time over the Xbox's 1/30 s: every frame steps, by its share of an
+// Xbox frame's step, so the marker moves as fast as on the Xbox and moves on every frame. That matters on the green:
+// the putting line hides while the marker moves and shows again as soon as a frame does not move it. Holding calls
+// back to the Xbox's rate (and the calls between made steps of nothing) moved it at the right speed, but it stood
+// still on the frames between, and above about 60 FPS the line came back on them: it flickered as you aimed. Presses
+// and releases go through as they are; FRAME RATE: ORIGINAL leaves every call as it is.
 namespace {
-void StepOfNothing(X86Context& ctx, uint8_t* base, uint32_t start_offset,
-                   void (*call)(X86Context&, uint8_t*)) {
-    uint32_t aim = ::kernel::R32(ctx.ecx + 0x10) + 0x9AA8, clock = ::kernel::R32(0x0042AD34);
-    if (!clock || aim < 0x10000) return call(ctx, base);
-    uint32_t start = ::kernel::R32(aim + start_offset);
-    ::kernel::W32(aim + start_offset, ::kernel::R32(clock + 0x18));
-    call(ctx, base);
-    ::kernel::W32(aim + start_offset, start);
+void ScaleDpad(X86Context& ctx) {
+    if (links::g_original_fps) return;
+    uint32_t event = ::kernel::R32(ctx.esp + 4);
+    uint32_t state = event ? ::kernel::R32(event + 0x10) : 0;
+    if (state != 2) return;
+    uint32_t raw = ::kernel::R32(ctx.esp + 8);
+    float direction;
+    std::memcpy(&direction, &raw, 4);
+    direction *= FrameTime() * 30.0f;
+    std::memcpy(&raw, &direction, 4);
+    ::kernel::W32(ctx.esp + 8, raw);
 }
 }  // namespace
 X86_EXTERN_FUNC(__imp__sub_00215F10);
 X86_FUNC(sub_00215F10) {
-    if (DpadStep(ctx, 0)) return __imp__sub_00215F10(ctx, base);
-    StepOfNothing(ctx, base, 0x138, __imp__sub_00215F10);
+    ScaleDpad(ctx);
+    __imp__sub_00215F10(ctx, base);
 }
 X86_EXTERN_FUNC(__imp__sub_00215F20);
 X86_FUNC(sub_00215F20) {
-    if (DpadStep(ctx, 1)) return __imp__sub_00215F20(ctx, base);
-    StepOfNothing(ctx, base, 0x13C, __imp__sub_00215F20);
+    ScaleDpad(ctx);
+    __imp__sub_00215F20(ctx, base);
 }

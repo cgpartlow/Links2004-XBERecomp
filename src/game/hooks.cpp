@@ -194,18 +194,30 @@ void LogHeapFull(X86Context& ctx, uint8_t* base) {
 }
 
 // ---- start-up ----
-// The game's heaps are sized by HeapSizes.lua (GameLuaFiles.res), in megabytes: OUTBACK, the engine's main heap, is 7.
-// 0x34812 in the heap set-up (0x346xx): one heap's size just worked out (eax, bytes), its number at [ebp - 0x5C] (its
-// name from the table at 0x4299F8: 3 is OUTBACK). Each course's paging buffer, 2 to 2.3 MB in one block, comes from
-// OUTBACK when a round loads; after a few hours of play the heap holds 4.5 MB free but in pieces no bigger than 1 to
-// 2 MB, and the game reboots through its out of memory handler (LogHeapFull above), typically as a career event
-// starts. OUTBACK is given kOutbackBytes instead: the console's 64 MB held the game to 7, a PC need not.
+// The game's heaps are sized by HeapSizes.lua (GameLuaFiles.res), in megabytes. 0x34812 in the heap set-up (0x346xx):
+// one heap's size just worked out (eax, bytes), its number at [ebp - 0x5C] (its name from the table at 0x4299F8).
+// After a few hours of play two of them run out, and the game reboots through its out of memory handler (LogHeapFull
+// above), typically as a career event starts or a challenge ends:
+//   3 OUTBACK, the engine's main heap, 7 MB: each course's paging buffer, 2 to 2.3 MB in one block, comes from it when
+//     a round loads, and after a while its 4.5 MB free are in pieces no bigger than 1 to 2 MB;
+//   0 SAFARI, the general one, 1.5 MB: hundreds of 736 byte blocks (815, 600 KB, after 2.5 hours on a Steam Deck)
+//     leave no 64 KB in one piece.
+// Each is given 32 MB instead, room for days of play: the console's 64 MB held the game to these, a PC need not.
+// Their memory is the guest's virtual space (mem::AllocateVirtual), not its 64 MB of physical memory; past 64 MB
+// in all, MmQueryStatistics reports none available, which the game only reads to measure what its loads used
+// (0x193490, 0x1934A0). Blocks link with whole addresses and sizes (LogHeapFull), so any size fits.
 void GrowGameHeap(X86Context& ctx, uint8_t*) {
-    constexpr uint32_t kOutback = 3, kOutbackBytes = 16u << 20;
-    if (::kernel::R32(ctx.ebp - 0x5C) != kOutback || ctx.eax >= kOutbackBytes) return;
-    LOGR("heap: OUTBACK, the game's main heap, is %u MB instead of %.2f MB", kOutbackBytes >> 20,
-         double(ctx.eax) / (1 << 20));
-    ctx.eax = kOutbackBytes;
+    static const struct {
+        uint32_t heap;
+        const char* name;
+        uint32_t bytes;
+    } kGrown[] = {{3, "OUTBACK, the game's main heap", 32u << 20}, {0, "SAFARI, the general heap", 32u << 20}};
+    uint32_t heap = ::kernel::R32(ctx.ebp - 0x5C);
+    for (const auto& g : kGrown) {
+        if (g.heap != heap || ctx.eax >= g.bytes) continue;
+        LOGR("heap: %s, is %u MB instead of %.2f MB", g.name, g.bytes >> 20, double(ctx.eax) / (1 << 20));
+        ctx.eax = g.bytes;
+    }
 }
 
 // ---- downloadable content ----

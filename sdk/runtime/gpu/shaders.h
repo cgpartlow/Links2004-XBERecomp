@@ -45,7 +45,9 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 
 // vertex program microcode to HLSL, regs is the bit mask of v registers the draw supplies
 // decode: VertexDecode per register, 4 bits each, for elements the input assembler hands over raw
-std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0);
+// motion: the shader also hands on where the vertex was last frame (MotionConstants) and takes the jitter
+std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0,
+                              bool motion = false);
 // the program reads c-37, the viewport offset that carries the XDK's half pixel screen space offset
 bool ReadsViewportOffset(const std::vector<uint32_t>& program);
 // fixed function vertex state a shader is built for
@@ -56,14 +58,16 @@ struct FixedKey {
     uint32_t tex[4] = {};  // per stage: coordinate set, texgen at bit 4, D3DTTFF count at bit 8, projected bit 11, set size at bit 12
 };
 FixedKey MakeFixedKey(const State& s);
-std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {});
-std::string PixelHlsl(const PixelKey& k);
+std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {},
+                            bool motion = false);
+// motion: a second output, SV_Target1, the pixel's motion in uv from this frame to the last
+std::string PixelHlsl(const PixelKey& k, bool motion = false);
 // a screen quad's vertex or pixel shader: texture coordinates as the quad was drawn, before its far edges were pulled out
 std::string QuadHlsl(std::string s);
 // depth stored reversed (1 at the near clip, 0 at the far one) from DrawConstants::zparams, for a vertex shader
 std::string ReversedDepthHlsl(std::string s);
 // the geometry shader that draws a point as its console pixel
-std::string PointHlsl();
+std::string PointHlsl(bool motion = false);
 
 // HLSL a backend extension adds; the defaults write the console path
 struct ShaderHooks {
@@ -110,6 +114,13 @@ struct DrawConstants {
     float stip_scale[4];     // by hand (Links 2004): host pixels per console pixel across and down, for the stipple;
                              // w: down over across, for rtshift
     uint32_t stipple[32];    // the stipple's rows
+};
+
+// a draw that writes motion vectors, register b2: the constants the same draw had last frame and the jitter
+struct MotionConstants {
+    float vsc[192][4];  // vertex program constants, hardware order as State::vsc
+    float wvp[16];      // fixed function: DrawConstants::wvp
+    float jitter[4];    // x y: added to the clip position times w; z w: the stipple's shift in pixels
 };
 
 }  // namespace gpu

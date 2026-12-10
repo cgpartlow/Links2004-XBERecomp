@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -65,7 +66,25 @@ const ShaderHooks& Hooks() {
     return g_shader_hooks ? *g_shader_hooks : plain;
 }
 
-std::string Common() { return kCommonHead + Hooks().Constants() + kCommonTail; }
+// Motion vectors (Extension::Motion, gpu/ext.h): the vertex shader hands on the position in console pixels as drawn
+// and as the same draw put it last frame, each times its w so it interpolates straight across the surface; the pixel
+// shader writes the difference to a second target. The last frame's constants are b2 (MotionConstants), and the
+// jitter an upscaler asks for moves every position by part of a pixel.
+const char* kMotionVOut = "    float3 mcur : TEXCOORD6;\n    float3 mprev : TEXCOORD7;\n";
+const char* kMotionConstants = R"(cbuffer PV : register(b2) {
+    float4 cprev[192];
+    float4x4 pwvp;
+    float4 jitter;
+};
+)";
+
+std::string Common(bool motion = false) {
+    std::string s = kCommonHead + Hooks().Constants() + kCommonTail;
+    if (!motion) return s;
+    const char* at = "    float fogamt : TEXCOORD4;\n";
+    s.insert(s.find(at) + std::strlen(at), kMotionVOut);
+    return s + kMotionConstants;
+}
 
 // vertex programs
 
@@ -705,11 +724,90 @@ bool ReadsViewportOffset(const std::vector<uint32_t>& prog) {
     return false;
 }
 
-std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode) {
-    std::string s = Common();
+namespace {
+
+bool InsertAfter(std::string& s, const char* at, const char* text);
+
+// the program run again on the last frame's constants, for where its position was then: the instructions as main
+// has them, every c[] read from cprev[]
+std::string PrevPosHlsl(const std::string& body) {
+    std::string b;
+    b.reserve(body.size() + 1024);
+    for (size_t i = 0; i < body.size(); i++) {
+        bool ident = i && (std::isalnum(static_cast<unsigned char>(body[i - 1])) || body[i - 1] == '_');
+        if (body[i] == 'c' && i + 1 < body.size() && body[i + 1] == '[' && !ident) {
+            b += "cprev";
+            continue;
+        }
+        b += body[i];
+    }
+    return "float4 PrevPos(VIn i) {\n" + std::string(kVsPrologue) + b + "    return oPos;\n}\n";
+}
+
+// the vertex program's epilogue: both positions handed on, then the jitter
+const char* kMotionProgram = R"(    precise float4 pp = PrevPos(i);
+    pp.w = magclamp(pp.w);
+    o.mcur = float3(p.xy * p.w, p.w);
+    o.mprev = float3(pp.xy * pp.w, pp.w);
+    o.pos.xy += jitter.xy * o.pos.w;
+)";
+// screen space vertices stay where they are
+const char* kMotionPretransformed = R"(    o.mcur = float3(p.xy * p.w, p.w);
+    o.mprev = o.mcur;
+    o.pos.xy += jitter.xy * o.pos.w;
+)";
+// fixed function: clip space to console pixels, times w
+const char* kMotionFixed = R"(    float4 pcp = mul(ip, pwvp);
+    o.mcur = float3((float2(cp.x, -cp.y) + cp.w) * 0.5 * surf.xy, cp.w);
+    o.mprev = float3((float2(pcp.x, -pcp.y) + pcp.w) * 0.5 * surf.xy, pcp.w);
+    o.pos.xy += jitter.xy * o.pos.w;
+)";
+// the pixel shader's second output: where the pixel's surface was last frame minus where it is, in uv, nothing where
+// either position is behind the camera; then the draw's mark (ext.w; negative, 0.5 - ext.w times the pixel's alpha
+// where it has any) and, marked, its depth (gpu/ext.h kMotionFormat)
+const char* kMotionPixel = R"(struct POut {
+    float4 c : SV_Target0;
+    float4 m : SV_Target1;
+};
+float2 motionuv(VOut i) {
+    if (i.mcur.z <= 0 || i.mprev.z <= 0) return 0;
+    return (i.mprev.xy / i.mprev.z - i.mcur.xy / i.mcur.z) / surf.xy;
+}
+// the stipple a pixel to a cell and moved each frame (jitter.zw): an upscaler's history then averages a fade's dither
+// into the see-through it stands for, where the console's pattern, still on the screen, stayed a coarse checker
+void stipplet(float2 p) {
+    uint2 q = (uint2(floor(p)) + uint2(jitter.zw)) & 31;
+    uint row = stip[q.y >> 2][q.y & 3];
+    if (((row >> q.x) & 1) == 0) discard;
+}
+)";
+
+std::string MotionPixelHlsl(std::string s) {
+    const char* main_at = "float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n";
+    size_t m = s.find(main_at);
+    if (m == std::string::npos) return s;
+    s.replace(m, std::strlen(main_at), "POut main(VOut i, bool front : SV_IsFrontFace) {\n");
+    // before main and anything QuadHlsl put ahead of it
+    size_t head = s.find("float4 unstretch(");
+    s.insert(head != std::string::npos && head < m ? head : m, kMotionPixel);
+    const char* stip = "stipple(i.pos.xy);\n";
+    size_t st = s.find(stip);
+    if (st != std::string::npos) s.replace(st, std::strlen(stip), "stipplet(i.pos.xy);\n");
+    const char* ret = "return outc;\n}\n";
+    size_t r = s.rfind(ret);
+    if (r != std::string::npos)
+        s.replace(r, std::strlen(ret), "POut po;\npo.c = outc;\npo.m = float4(motionuv(i), ext.w < 0 ? (outc.a > 0.004 ? 0.5 - ext.w * saturate(outc.a) : 0) : ext.w, ext.w > 0 ? i.pos.z : 0);\nreturn po;\n}\n");
+    return s;
+}
+
+}  // namespace
+
+std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, uint64_t decode, bool motion) {
+    std::string s = Common(motion);
     s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
+    size_t body_at = s.size();
     for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
         Tok k{&prog[n]};
         uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
@@ -743,7 +841,12 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         }
         if (k.f(3, 0, 1)) break;  // last instruction
     }
+    std::string body = s.substr(body_at);
     s += kVsEpilogue;
+    if (motion) {
+        s.insert(s.find("VOut main("), PrevPosHlsl(body));
+        InsertAfter(s, "    o.pos = q;\n", kMotionProgram);
+    }
     return s;
 }
 
@@ -775,8 +878,8 @@ FixedKey MakeFixedKey(const State& s) {
 }
 
 // D3D's fixed function vertex pipeline: transform, lighting in view space, texture coordinate generation and transforms
-std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& f) {
-    std::string s = Common();
+std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& f, bool motion) {
+    std::string s = Common(motion);
     s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
@@ -856,7 +959,11 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    }\n";
     }
     s += "    oFog = " + v(5, "float4(0,0,0,0)") + ";\n";
-    if (pretransformed) return s + kVsEpilogue;
+    if (pretransformed) {
+        s += kVsEpilogue;
+        if (motion) InsertAfter(s, "    o.pos = q;\n", kMotionPretransformed);
+        return s;
+    }
     s += R"(
     VOut o;
     // like the pretransformed ones, target sized passes end half a console pixel short of the far edges
@@ -876,11 +983,12 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     return o;
 }
 )";
+    if (motion) InsertAfter(s, "    o.pos = cp;\n", kMotionFixed);
     return s;
 }
 
-std::string PixelHlsl(const PixelKey& k) {
-    std::string s = Common();
+std::string PixelHlsl(const PixelKey& k, bool motion) {
+    std::string s = Common(motion);
     s += PsHelpers();
     for (int i = 0; i < 4; i++) {
         const TexInfo& t = k.tex[i];
@@ -965,7 +1073,8 @@ std::string PixelHlsl(const PixelKey& k) {
     if (k.stipple) body += "stipple(i.pos.xy);\n";
     body += Hooks().Output() + "return outc;\n}\n";
     s += body;
-    return k.quad ? QuadHlsl(std::move(s)) : s;
+    if (k.quad) s = QuadHlsl(std::move(s));
+    return motion ? MotionPixelHlsl(std::move(s)) : s;
 }
 
 // the vertex shader hands on the pixel position as drawn and as pulled (e), the pixel shader takes the stretch back out
@@ -1019,8 +1128,8 @@ std::string ReversedDepthHlsl(std::string s) {
 }
 
 // a point covers its console pixel, several host pixels on an upscaled target: drawn as a quad of that size
-std::string PointHlsl() {
-    return Common() + R"(
+std::string PointHlsl(bool motion) {
+    return Common(motion) + R"(
 [maxvertexcount(4)]
 void main(point VOut v[1], inout TriangleStream<VOut> strip) {
     float2 half_pixel = v[0].pos.w / surf.xy;  // in clip units, the target spans 2 across surf.xy pixels

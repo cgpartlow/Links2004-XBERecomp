@@ -26,11 +26,14 @@ rem only the runtime DLLs the executables import; xbe_recomp.exe needs its own c
 rem exe it starts
 del /q "%OUT%\compiler\*.dll" 2>nul
 for %%f in (msvcp140 vcruntime140) do copy /y "%VCRUNTIME%\%%f.dll" "%OUT%\compiler\" >nul
-rem the compiler folder without its work folder: no game code goes in the zip, the first start builds it
-7z a "%ZIP%" ".\%OUT%\%GAME_EXE%.exe" ".\%OUT%\release\assets" ".\%OUT%\compiler" .\README.md "%SDK%\THIRD_PARTY.txt" .\LICENSE "%D3DCOMPILER%" "%VCRUNTIME%\msvcp140.dll" "%VCRUNTIME%\vcruntime140.dll" "%VCRUNTIME%\vcruntime140_1.dll" -xr!work
+rem the compiler folder without its work folder: no game code goes in the zip, the first start builds it; the fonts
+rem the upscaled UI draws its letters from (public domain and SIL OFL, see fonts\README.md)
+7z a "%ZIP%" ".\%OUT%\%GAME_EXE%.exe" ".\%OUT%\release\assets" ".\%OUT%\compiler" .\README.md .\fonts "%SDK%\THIRD_PARTY.txt" .\LICENSE "%D3DCOMPILER%" "%VCRUNTIME%\msvcp140.dll" "%VCRUNTIME%\vcruntime140.dll" "%VCRUNTIME%\vcruntime140_1.dll" -xr!work
 if errorlevel 1 exit /b 1
 rem the list of shaders play has needed so far (recipes, none of the game's code): a new install compiles them in the
 rem background on its first start instead of stalling as each is first drawn
 if exist "%OUT%\shaders.list" 7z a "%ZIP%" ".\%OUT%\shaders.list" >nul
+rem the library DLSS 5 is called from when it runs without Streamline (built when NVIDIA's NGX library was downloaded)
+if exist "%OUT%\links_nvngx.dll" 7z a "%ZIP%" ".\%OUT%\links_nvngx.dll" >nul
 echo.
 echo   %ZIP% is ready: no game files or game code are in it, attach it to a GitHub release.

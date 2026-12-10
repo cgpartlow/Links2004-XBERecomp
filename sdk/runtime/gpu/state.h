@@ -188,6 +188,9 @@ struct State {
     float zscale = 16777215.0f;  // depth buffer units per 1.0
     // by hand (Links 2004): D3DDevice_SetStipple's 32 rows of 32 pixels, drawn where a bit is set
     std::array<uint32_t, 32> stipple{};
+    // by hand: what the title's own hooks mark the draws they surround with, for an extension (Links 2004: 1 while it
+    // draws the 3D grass), 0 elsewhere
+    uint32_t title_mark = 0;
 };
 
 }  // namespace gpu

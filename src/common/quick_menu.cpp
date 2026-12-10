@@ -129,7 +129,9 @@ std::vector<Item> Items(int page) {
         if (size_t(page) >= pages.size()) return out;
         int i = 0;
         for (const QuickRow& r : pages[size_t(page)].rows) {
-            Item it{r.confirm ? Kind::Action : Kind::Setting, r.label, r.value ? r.value() : std::string(), {}, i++, {}};
+            int index = i++;  // its place among the page's rows, shown or not
+            if (r.shown && !r.shown()) continue;
+            Item it{r.confirm ? Kind::Action : Kind::Setting, r.label, r.value ? r.value() : std::string(), {}, index, {}};
             out.push_back(std::move(it));
         }
         return out;
@@ -568,17 +570,20 @@ void DrawQuickMenu() {
 namespace {
 // A controller's stick at the edge of its gate, pushed mostly straight one way, is the full way that way. Today's
 // sticks have round gates: a backswing a few degrees off straight stops at 99% of the way back (-32639 with -2921 to
-// the side, say), which the swing never counts as a full backswing, where the mouse's swing is exactly -32767. Near an
-// axis the stick is stretched out toward the square of numbers the Xbox's stick has, the more the nearer it is, and
-// along the diagonals (past 25 degrees off an axis) it is left round, so aiming at an angle keeps its speed. The last
+// the side, say), which the swing never counts as a full backswing, where the mouse's swing is exactly -32767. Within
+// 30 degrees of an axis the stick is stretched all the way out to the square of numbers the Xbox's stick has (at the
+// edge of the gate the axis it is nearest reads full), from there to 40 degrees less and less, and along the
+// diagonals beyond it is left round, so aiming at an angle keeps its speed. (The stretch used to fade out from
+// straight to 25 degrees, which left a backswing pulled 16 to 25 degrees off straight a few percent short.) The last
 // 2% of the way counts as all of it, for a stick that wears short of its edge.
 void SquareStick(int16_t& sx, int16_t& sy) {
     float x = sx / 32767.0f, y = sy / 32767.0f;
     float ax = std::fabs(x), ay = std::fabs(y), most = std::max(ax, ay), least = std::min(ax, ay);
     if (most < 0.0001f) return;
-    constexpr float kAxis = 0.4663f;   // tan 25 degrees: nearer an axis than that, the stick is stretched
+    constexpr float kSquare = 0.5774f;  // tan 30 degrees: nearer an axis than that, the stick is stretched to square
+    constexpr float kRound = 0.8391f;   // tan 40 degrees: further than that, it is left round
     constexpr float kOuter = 0.98f;
-    float axial = std::clamp(1.0f - (least / most) / kAxis, 0.0f, 1.0f);
+    float axial = std::clamp((kRound - least / most) / (kRound - kSquare), 0.0f, 1.0f);
     float stretch = 1.0f + (std::sqrt(x * x + y * y) / most - 1.0f) * axial;
     float k = stretch / kOuter;
     sx = int16_t(std::clamp(std::lround(x * k * 32767.0f), -32768L, 32767L));

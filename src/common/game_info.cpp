@@ -7,10 +7,13 @@
 #include "common/quick_menu.h"
 #include "common/ui_font.h"
 #include "common/ui_upscale.h"
+#include "common/upscaler.h"
 
 namespace links {
 void StartSoundtracks(void* hwnd);  // soundtracks.cpp: music from the soundtracks folder, for the game's custom soundtracks
 void InstallDownloadedContent();    // dlc.cpp: downloadable courses from the assets folder onto the hard disk
+void OfferDownloads();              // setup.cpp: the first start's window, the upscalers' files all at once
+extern bool g_downloads_offered;    // setup.cpp: that window was answered
 extern bool g_fps_counter;          // pc_graphics.cpp: PC GRAPHICS > FPS COUNTER
 extern bool g_original_fps;         // pc_graphics.cpp: PC GRAPHICS > FRAME RATE: ORIGINAL (rounds at 30 FPS)
 extern uint32_t g_lod_percent;      // pc_graphics.cpp: PC GRAPHICS > LOD DISTANCE, percent of the game's
@@ -26,9 +29,12 @@ void Ui(double fps) {
     DrawQuickMenu();
 }
 
-// the game window is up, before the boot: downloadable courses from assets, the port's windows' font before the
-// renderer builds the font atlas, then the soundtracks
+// the game window is up, before the boot: the first start's downloads (DLSS, FSR) and the renderer's upscaler before
+// the renderer is made, downloadable courses from assets, the port's windows' font before the renderer builds the font
+// atlas, then the soundtracks
 void Window(void* hwnd) {
+    OfferDownloads();
+    InstallUpscaler();
     InstallDownloadedContent();
     LoadUiFont();
     StartSoundtracks(hwnd);
@@ -57,7 +63,19 @@ const app::GameInfo app::kGame = {
                 {"grass_distance", nullptr, &links::g_grass_percent},
                 {"skip_intro", &links::g_skip_intro, nullptr},
                 {"smooth_animation", &links::g_smooth_animation, nullptr},
-                {"field_of_view", nullptr, &links::g_fov_percent}},
+                {"field_of_view", nullptr, &links::g_fov_percent},
+                {"upscaler", nullptr, &links::g_upscaler},
+                {"upscaler_quality", nullptr, &links::g_upscaler_quality},
+                {"neural_rendering", nullptr, &links::g_neural},
+                {"neural_passes", nullptr, &links::g_neural_passes},
+                {"ambient_occlusion", nullptr, &links::g_ambient_occlusion},
+                {"rt_ambient_occlusion", nullptr, &links::g_rt_occlusion},
+                {"rt_shadows", nullptr, &links::g_rt_shadows},
+                {"reflections", nullptr, &links::g_reflections},
+                {"frame_generation", nullptr, &links::g_frame_generation},
+                {"downloads_offered", &links::g_downloads_offered, nullptr},
+                {"experimental_features", &links::g_experimental, nullptr},
+                {"experimental_asked", &links::g_experimental_asked, nullptr}},
     .load = links::LoadControls,          // reads more from the settings file's toml::table: the keys
     .save = links::SaveControls,          // writes more into it
     .init = links::Init,                  // after the settings load, before the window and boot

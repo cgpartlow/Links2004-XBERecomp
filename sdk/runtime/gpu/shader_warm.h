@@ -44,11 +44,13 @@ void Start();
 // the title made or selected a vertex program: its listed shaders can be compiled now
 void NoteProgram(const std::vector<uint32_t>& program);
 
-// a shader the title just needed (its cache name and what it was generated from), added to the list when new
-void RecordPixel(uint64_t shader, const PixelKey& key);
+// a shader the title just needed (its cache name and what it was generated from), added to the list when new;
+// motion: the variant that writes motion vectors (PixelHlsl, VertexProgramHlsl, FixedVertexHlsl)
+void RecordPixel(uint64_t shader, const PixelKey& key, bool motion = false);
 void RecordProgram(uint64_t shader, const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode, bool sprite,
-                   bool quad);
-void RecordFixed(uint64_t shader, uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& key, bool quad);
+                   bool quad, bool motion = false);
+void RecordFixed(uint64_t shader, uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& key, bool quad,
+                 bool motion = false);
 
 }  // namespace warm
 }  // namespace gpu

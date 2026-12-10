@@ -24,6 +24,7 @@ namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
 const char* kAntiAliasing[] = {"off", "fxaa", "smaa"};  // Settings::anti_aliasing
+const char* kShadowQuality[] = {"low", "medium", "high", "ultra"};  // Settings::shadow_quality
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
 
@@ -112,6 +113,9 @@ void Load() {
     std::string aa = t["anti_aliasing"].value_or(std::string(kAntiAliasing[s.anti_aliasing % 3]));
     for (uint32_t i = 0; i < 3; i++)
         if (aa == kAntiAliasing[i]) s.anti_aliasing = i;
+    std::string sq = t["shadow_quality"].value_or(std::string(kShadowQuality[s.shadow_quality % 4]));
+    for (uint32_t i = 0; i < 4; i++)
+        if (sq == kShadowQuality[i]) s.shadow_quality = i;
     s.ultrawide = t["ultrawide"].value_or(s.ultrawide);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.generated_textures = t["generated_textures"].value_or(s.generated_textures);
@@ -144,6 +148,7 @@ toml::table Table() {
                   {"vsync", s.vsync},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"anti_aliasing", kAntiAliasing[s.anti_aliasing % 3]},
+                  {"shadow_quality", kShadowQuality[s.shadow_quality % 4]},
                   {"ultrawide", s.ultrawide},
                   {"custom_textures", s.custom_textures},
                   {"generated_textures", s.generated_textures},

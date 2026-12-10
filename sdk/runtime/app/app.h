@@ -30,6 +30,9 @@ struct Settings {
     bool vsync = true;
     uint32_t aniso = 0;              // 0 as the game asks
     uint32_t anti_aliasing = 0;      // over the finished frame: 0 off, 1 FXAA, 2 SMAA (gpu/aa.h)
+    // shadow maps (depth targets drawn without a colour target, at their own size): 0 LOW at render scale, as every
+    // target; 1 MEDIUM, 2 HIGH, 3 ULTRA at 4, 6 and 8 host texels per console texel (gpu/d3d12.cpp ShadowScale)
+    uint32_t shadow_quality = 0;
     bool ultrawide = true;           // an output wider than 16:9 is filled (DisplayAspect), else 16:9 between bars
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool generated_textures = true;  // and those in textures\generated\, packs the game's own tools made on this PC

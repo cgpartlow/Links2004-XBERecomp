@@ -15,6 +15,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <bitset>
+#include <cfloat>
+#include <cstddef>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -98,6 +101,27 @@ struct Perf {
     uint64_t shaders = 0;
     uint64_t raw = 0;
     uint64_t lates = 0;
+    // the GPU's time for the frames it finished (from the first command to the last, timestamps), how many
+    double gpu = 0;
+    uint64_t gpu_frames = 0;
+    // video memory, the most used in the second and the budget Windows gives the game then (bytes)
+    uint64_t vram = 0;
+    uint64_t vram_budget = 0;
+    // the GPU's time in each section the marks (GpuMark) cut the frames into, in the order first seen
+    struct Section {
+        const char* name;
+        double ms;
+    };
+    Section sections[24] = {};
+    uint32_t section_count = 0;
+    void AddSection(const char* name, double ms) {
+        for (uint32_t i = 0; i < section_count; i++)
+            if (sections[i].name == name || !std::strcmp(sections[i].name, name)) {
+                sections[i].ms += ms;
+                return;
+            }
+        if (section_count < std::size(sections)) sections[section_count++] = {name, ms};
+    }
 };
 Perf g_perf;
 struct PerfScope {
@@ -160,7 +184,34 @@ O vs(uint id : SV_VertexID) {
     return o;
 }
 float psmain(O i) : SV_Depth { return img.SampleLevel(ps, i.uv, 0); }
+// Context::CopyDepth: the farthest of the four texels around the pixel, depth being reversed the least
+float psfar(O i) : SV_Depth {
+    float4 d = img.Gather(ps, i.uv);
+    return min(min(d.x, d.y), min(d.z, d.w));
+}
 )";
+
+// Context::CopyDepth's stencil: one bit a pass, kept where the source's stencil has it (the depth stencil pipeline
+// writes that bit alone, EnsureStencilCopyPipeline). The source read nearest, at the pixel's place in it.
+const char* kStencilHlsl = R"(
+Texture2D<uint2> sten : register(t0);
+cbuffer B : register(b1) { uint4 bit; };
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+void psbit(O i) {
+    uint w, h;
+    sten.GetDimensions(w, h);
+    uint2 q = min(uint2(i.uv * float2(w, h)), uint2(w, h) - 1);
+    if ((sten.Load(int3(q, 0)).g & bit.x) == 0) discard;
+}
+)";
+constexpr DXGI_FORMAT kStencilRead = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;  // kDepthFormat's stencil plane
+constexpr uint32_t kStencilBits = 8;
 
 const char* kClearHlsl = R"(
 cbuffer B : register(b1) { float4 colour; };
@@ -379,6 +430,8 @@ struct PsoKey {
     float zslope;
     uint32_t rtfmt;
     uint32_t sprite;  // DrawShaders::sprite
+    uint32_t motion;  // DrawShaders::motion: a second target, kMotionFormat
+    uint32_t stream;  // its triangles streamed out for the extension (Extension::Stream): 1 + the stage's coordinates
 };
 
 // Blit's settings past the source and its rectangle
@@ -439,6 +492,7 @@ struct DrawShaders {
     bool quad = false;
     bool fixed_transform = false;  // fixed function on untransformed vertices: the shader reads matrices and lights
     bool sprite = false;           // a program's points drawn as point sprites (SpriteHlsl)
+    bool motion = false;           // writes motion vectors too (Extension::Motion)
     FixedKey fk;
     uint64_t vkey = 0;
     uint64_t vh = 0;
@@ -478,6 +532,10 @@ public:
     ID3D12GraphicsCommandList* List() override { return cl_.Get(); }
     void Release(ComPtr<ID3D12Resource> r) override { CurrentFrame().garbage.push_back(std::move(r)); }
     D3D12_CPU_DESCRIPTOR_HANDLE View(const Target& t) override { return Cpu(rtv_heap_.Get(), t.view, rtv_inc_); }
+    ID3D12DescriptorHeap* Views() override { return srv_heap_.Get(); }
+    uint32_t AllocViews(uint32_t n) override { return AllocSrvSlots(n); }
+    D3D12_CPU_DESCRIPTOR_HANDLE ViewCpu(uint32_t slot) override { return Cpu(srv_heap_.Get(), slot, srv_inc_); }
+    D3D12_GPU_DESCRIPTOR_HANDLE ViewGpu(uint32_t slot) override { return Gpu(srv_heap_.Get(), slot, srv_inc_); }
     void Unbind() override { bound_rt_ = bound_ds_ = nullptr; }
     void Capture(Target& t, const char* tag, float mul) override;
     float Scale() const override { return scale_; }
@@ -486,6 +544,12 @@ public:
         h = guest_h_;
     }
     uint64_t Presents() const override { return presents_; }
+    void GpuMark(const char* name) override;
+    void Restore() override {
+        Begin();
+        last_vsc_gpu_ = 0;
+        last_dc_gpu_ = 0;
+    }
 
 private:
     struct Frame {
@@ -542,8 +606,14 @@ private:
     ID3D12PipelineState* EnsurePassPipeline(const char* hlsl, const char* entry, DXGI_FORMAT rtv, float blend);
     // Draw, in call order, each callee right after its caller
     bool DepthCopy(const State& s);
-    ID3D12PipelineState* EnsureDepthCopyPipeline();
+    ID3D12PipelineState* EnsureDepthCopyPipeline(bool farthest = false);
+    void CopyDepth(Target& src, Target& dst) override {
+        if (ID3D12PipelineState* pso = EnsureDepthCopyPipeline(true)) DrawDepthCopy(src, dst, pso);
+        CopyStencil(src, dst);
+    }
     void DrawDepthCopy(Target& src, Target& dst, ID3D12PipelineState* pso);
+    ID3D12PipelineState* EnsureStencilCopyPipeline(uint32_t bit);
+    void CopyStencil(Target& src, Target& dst);
     bool AssembleDraw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
                       Assembled& a);
     bool BindTargets(const State& s);
@@ -567,7 +637,8 @@ private:
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
     ID3D12PipelineState* EnsurePipeline(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps);
     void FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
-    void ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, bool sprite);
+    void ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, bool sprite, bool motion);
+    void UploadMotionConstants(const State& s, const DrawConstants& c);
     float TargetScale() const;   // host pixels per console pixel of the bound target, across
     float TargetScaleY() const;  // ...and down
     float WantScaleX(float scale_y) const;
@@ -582,7 +653,7 @@ private:
                      const DrawTextures& stages);
     void CaptureTextures(const State& s, const DrawTextures& stages);
     void EndDrawCapture(const State& s, const Assembled& a, uint32_t count, const DrawConstants& c);
-    void CaptureInputs(const State& s, const Assembled& a, const DrawConstants& c);
+    void CaptureInputs(const State& s, const Assembled& a, const DrawConstants& c, size_t most);
     void CaptureShaders(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk);
     void CaptureShader(const char* kind, uint64_t key, const std::string& src);
     void SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages);
@@ -618,10 +689,13 @@ private:
     void FinishCapture(const Surface& front);
     void StartCapture();
     void ResizeSwap();
+    void RemakeSwap();
     void UploadGammaRamp();
     void DrawFrame(Target* t, uint32_t bi);
     void BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE rh);
+    void BlitShown(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t rect[4]);
     void RenderUi();
+    ID3D12Resource* DrawHudLess(uint32_t rect[4]);
     void ReleaseOldTextures();
     void ResetFrame();
     void CountFps();
@@ -651,7 +725,8 @@ private:
         bool sized;  // the entry is there at the surface's size
     };
     Target* FindTarget(const Surface& s, bool depth);
-    Target* EnsureTarget(const Surface& s, bool depth);
+    // alone: a depth surface drawn or cleared with no colour surface set, a shadow map when its size is its own
+    Target* EnsureTarget(const Surface& s, bool depth, bool alone = false);
     // EnsureTarget's steps, in call order
     TargetSlot FindTargetSlot(const Surface& s, bool depth, uint64_t alt);
     uint64_t SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const;
@@ -705,11 +780,31 @@ private:
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<IDXGISwapChain3> swap_;
     ComPtr<ID3D12Resource> bb_[kFrames];
+    // the frame without the HUD at the back buffer's size, for frame generation (Extension::HudLess); its view is
+    // the last of rtv_heap_'s
+    ComPtr<ID3D12Resource> hudless_;
+    D3D12_RESOURCE_STATES hudless_state_ = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    uint32_t hudless_w_ = 0, hudless_h_ = 0;
     ComPtr<ID3D12Fence> fence_;
     HANDLE event_ = nullptr;
     uint64_t fence_value_ = 0;
     Frame frames_[kFrames];
     uint64_t frame_ = 0;
+    // perf diagnostic: up to kGpuMarks timestamps a frame (its first command, each GpuMark, its last) resolved into
+    // gpu_times_read_, read once the frame's fence has passed; and the adapter, for the video memory in use
+    static constexpr uint32_t kGpuMarks = 32;
+    ComPtr<ID3D12QueryHeap> gpu_times_;
+    ComPtr<ID3D12Resource> gpu_times_read_;
+    double gpu_tick_ms_ = 0;
+    bool gpu_timing_ = false;                        // this frame's first timestamp was written
+    bool gpu_timed_[kFrames] = {};                   // a frame slot's were resolved, not read yet
+    const char* gpu_mark_names_[kFrames][kGpuMarks] = {};  // the section each timestamp starts
+    uint32_t gpu_marks_[kFrames] = {};               // timestamps written in the slot's frame
+    ComPtr<IDXGIAdapter3> adapter3_;
+    void StartGpuTimes();
+    void BeginGpuTime();
+    void EndGpuTime();
+    void SampleVideoMemory();
     // texture view sets made since the descriptor ring last started over, by a hash of their resources and views, to
     // their first slot; resources freed in that time go to the frame's garbage, so no other one takes their address
     std::unordered_map<uint64_t, uint32_t> view_sets_;
@@ -771,12 +866,80 @@ private:
     Target* bound_ds_ = nullptr;
     Target* draw_rt_ = nullptr;  // the draw's targets, the bound ones go when a texture's copy is drawn
     Target* draw_ds_ = nullptr;
+    // Extension::Motion for the bound colour target, and the motion target bound with it (0 none)
+    struct MotionBind {
+        bool on = false;
+        float jitter[4] = {};
+        float mip_bias = 0;
+        float cutout_bias = 0;  // an alpha tested draw's
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+    } motion_;
+    uint64_t bound_motion_ = 0;
+    // each motion draw's constants this frame, found again the next by what it draws (motion_key_) and how many
+    // draws of the same came before it
+    // a set of 64 bit hashes in one array, open addressed: a draw's insert allocates nothing once the frame's count
+    // has been reached before, and clearing it keeps the array
+    struct HashSet {
+        std::vector<uint64_t> slots;  // 0 an empty slot; a key of 0 is kept as 1
+        size_t used = 0;
+        static uint64_t Stored(uint64_t k) { return k ? k : 1; }
+        bool Contains(uint64_t k) const {
+            if (slots.empty()) return false;
+            k = Stored(k);
+            size_t mask = slots.size() - 1;
+            for (size_t i = size_t(k ^ (k >> 32)) & mask;; i = (i + 1) & mask) {
+                if (slots[i] == k) return true;
+                if (!slots[i]) return false;
+            }
+        }
+        void Insert(uint64_t k) {
+            if ((used + 1) * 2 > slots.size()) Grow();
+            k = Stored(k);
+            size_t mask = slots.size() - 1;
+            for (size_t i = size_t(k ^ (k >> 32)) & mask;; i = (i + 1) & mask) {
+                if (slots[i] == k) return;
+                if (!slots[i]) {
+                    slots[i] = k;
+                    used++;
+                    return;
+                }
+            }
+        }
+        void Grow() {
+            std::vector<uint64_t> old = std::move(slots);
+            slots.assign(std::max<size_t>(old.size() * 2, 1024), 0);
+            used = 0;
+            for (uint64_t k : old)
+                if (k) Insert(k);
+        }
+        void Clear() {
+            if (used) std::fill(slots.begin(), slots.end(), 0);
+            used = 0;
+        }
+    };
+    struct MotionHistory {
+        std::unordered_map<uint64_t, std::vector<uint32_t>> draws;  // key: indices into snaps, in draw order
+        HashSet same;  // key and constants together, for an exact match
+        std::vector<MotionConstants> snaps;
+        // key, for a key drawn more than once: the constant registers that differ between its draws (vsc's, then
+        // wvp's four rows as 192 to 195), set as the frame becomes the last one (MotionVaries)
+        std::unordered_map<uint64_t, std::vector<uint16_t>> varies;
+        // key, with registers in varies: its draws (their places in draws[key]) by the sum of those registers' values,
+        // smallest first. Two draws' L1 distance over the registers is at least the difference of their sums, so
+        // MotionNearest only measures the draws whose sums lie within its best distance of its own.
+        std::unordered_map<uint64_t, std::vector<std::pair<float, uint32_t>>> order;
+    } motion_now_, motion_last_;
+    void MotionVaries(MotionHistory& h);
+    void MotionReset(MotionHistory& h);
+    const MotionConstants* MotionNearest(uint64_t key, const MotionConstants& m, uint32_t nth);
+    uint64_t motion_key_ = 0;
     uint32_t guest_w_ = 640;
     uint32_t guest_h_ = 480;
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
     float scale_ = 1.0f;    // host pixels per console pixel down a target (RenderScale)
     float scale_x_ = 1.0f;  // ...and across: as many more as the frame is shown wider than its console pixels are
+    uint32_t shadow_q_ = 0;  // Settings::shadow_quality the targets were made at
     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
     struct Late {
         ComPtr<ID3D12Resource> rb[kFrames];
@@ -863,6 +1026,10 @@ bool D3D12Backend::CreateDevice() {
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     dev_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_));
+    if (adapter) adapter.As(&adapter3_);
+    else factory_->EnumAdapterByLuid(dev_->GetAdapterLuid(), IID_PPV_ARGS(&adapter3_));
+    StartGpuTimes();
+    if (g_extension) g_extension->Device(dev_.Get(), adapter.Get(), factory_);
     ComPtr<IDXGIFactory5> f5;
     BOOL tear = FALSE;
     if (SUCCEEDED(factory_.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear));
@@ -885,7 +1052,9 @@ bool D3D12Backend::CreateSwapChain(HWND hwnd) {
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.Flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     ComPtr<IDXGISwapChain1> sc1;
-    if (FAILED(factory_->CreateSwapChainForHwnd(queue_.Get(), hwnd, &sd, nullptr, nullptr, &sc1))) {
+    // the extension's (frame generation's) when it makes one, else the usual one
+    bool made = g_extension && g_extension->SwapChain(factory_.Get(), queue_.Get(), hwnd, sd, sc1) && sc1;
+    if (!made && FAILED(factory_->CreateSwapChainForHwnd(queue_.Get(), hwnd, &sd, nullptr, nullptr, &sc1))) {
         LOGE("d3d12: no swap chain");
         return false;
     }
@@ -914,7 +1083,7 @@ void D3D12Backend::CreateBackBufferViews() {
 void D3D12Backend::CreateHeaps() {
     srv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSrvCount, true, srv_heap_);
     smp_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kSamplerCount, true, smp_heap_);
-    rtv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kRtvCount + kFrames, false, rtv_heap_);
+    rtv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kRtvCount + kFrames + 1, false, rtv_heap_);
     dsv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kDsvCount, false, dsv_heap_);
     CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true, ui_heap_);
     for (uint32_t i = kRtvCount; i-- > 0;) free_rtv_.push_back(i);
@@ -927,11 +1096,14 @@ bool D3D12Backend::CreateRootSignature() {
     ranges[0].NumDescriptors = 4;
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
     ranges[1].NumDescriptors = 4;
-    D3D12_ROOT_PARAMETER params[4] = {};
+    D3D12_ROOT_PARAMETER params[5] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[0].Descriptor.ShaderRegister = 0;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[1].Descriptor.ShaderRegister = 1;
+    // b2: MotionConstants, set by draws that write motion vectors
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[4].Descriptor.ShaderRegister = 2;
     for (int i = 0; i < 2; i++) {
         params[2 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[2 + i].DescriptorTable.NumDescriptorRanges = 1;
@@ -939,9 +1111,10 @@ bool D3D12Backend::CreateRootSignature() {
         params[2 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     }
     D3D12_ROOT_SIGNATURE_DESC rsd{};
-    rsd.NumParameters = 4;
+    rsd.NumParameters = 5;
     rsd.pParameters = params;
-    rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    // stream output for draws an extension streams out (Extension::Stream)
+    rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
     ComPtr<ID3DBlob> rs;
     ComPtr<ID3DBlob> err;
     if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs, &err))) return false;
@@ -981,6 +1154,7 @@ float D3D12Backend::WantScaleX(float scale_y) const {
 void D3D12Backend::LoadSettings() {
     scale_ = app::RenderScale(guest_h_);
     scale_x_ = WantScaleX(scale_);
+    shadow_q_ = app::Get().shadow_quality;
     texturedumper::Update();
     ext_ = g_extension.get();
     if (ext_) {
@@ -1096,13 +1270,25 @@ void D3D12Backend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator 
     targets_.erase(it);
 }
 
-// the host texture of a new target, at render scale or the extension's
+// SHADOWS (Settings::shadow_quality): host texels per console texel of a shadow map, 0 for the render scale. A
+// shadow map covers the same ground at any size, so more texels draw its edges finer; the game's are 512 and 1024
+// square (Links 2004: the golfer's, redrawn each frame, and the course's, drawn as a hole loads), 8 bytes a texel
+// here (kDepthFormat): ULTRA's 8192 square is 512 MB.
+constexpr float kShadowScale[] = {0, 4, 6, 8};
+constexpr uint32_t kMaxTargetSide = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+
+// the host texture of a new target, at render scale or the extension's, a shadow map at SHADOWS' if that is finer
 bool D3D12Backend::CreateTargetResource(Target& t, const Surface& s) {
     float sc = scale_, sx = scale_x_;
     if (ext_) ext_->MakeTarget(s, t.depth, t.gw, t.gh, sc, t.fmt);
-    if (sc != scale_) sx = sc;  // the extension's own scale, the same both ways
-    t.w = std::max(1u, uint32_t(std::lround(t.gw * sx)));
-    t.h = std::max(1u, uint32_t(std::lround(t.gh * sc)));
+    if (sc != scale_) sx = scale_x_ * sc / scale_;  // the extension's own scale, host pixels as square as ever
+    float shadow = t.shadow ? kShadowScale[shadow_q_ % 4] : 0;
+    if (shadow > 0) {
+        sc = std::max(sc, shadow);
+        sx = std::max(sx, shadow);
+    }
+    t.w = std::clamp(uint32_t(std::lround(t.gw * sx)), 1u, kMaxTargetSide);
+    t.h = std::clamp(uint32_t(std::lround(t.gh * sc)), 1u, kMaxTargetSide);
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC td = Texture2DDesc(DXGI_FORMAT_UNKNOWN, t.w, t.h);
     D3D12_CLEAR_VALUE cv{};
@@ -1118,8 +1304,20 @@ bool D3D12Backend::CreateTargetResource(Target& t, const Surface& s) {
         cv.Format = td.Format;
         t.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     }
-    return SUCCEEDED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, t.state, &cv,
-                                                   IID_PPV_ARGS(&t.res)));
+    bool made = SUCCEEDED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, t.state, &cv,
+                                                        IID_PPV_ARGS(&t.res)));
+    if (shadow > 0) {
+        if (made) {
+            LOGR("d3d12: shadow map %ux%u at %ux%u (SHADOWS %u)", t.gw, t.gh, t.w, t.h, shadow_q_);
+        } else {
+            // more than the GPU will give: the render scale's size, as LOW
+            LOGE("d3d12: shadow map %ux%u at %ux%u could not be made, it is made at the render scale", t.gw, t.gh, t.w,
+                 t.h);
+            t.shadow = false;
+            return CreateTargetResource(t, s);
+        }
+    }
+    return made;
 }
 
 // a view from the free pool, cleared; false when the pool is empty
@@ -1181,7 +1379,7 @@ Target* D3D12Backend::FindTarget(const Surface& s, bool depth) {
 }
 
 // the surface's target, made again at its size when that changed
-Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
+Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth, bool alone) {
     if (!s.header) return nullptr;
     uint64_t alt = 0;
     if (ext_ && !ext_->TargetKey(s, depth, alt)) return nullptr;
@@ -1193,6 +1391,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     t.depth = depth;
     t.gw = slot.gw;
     t.gh = slot.gh;
+    t.shadow = depth && alone && (slot.gw != guest_w_ || slot.gh != guest_h_);
     if (!CreateTargetResource(t, s)) return nullptr;
     g_perf.targets++;
     // an empty pool drops the new resource with t
@@ -1216,7 +1415,7 @@ void D3D12Backend::UpdateTargetUsed(uint32_t data) {
 
 bool D3D12Backend::BindTargets(const State& s) {
     Target* rt = EnsureTarget(s.rt, false);
-    Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
+    Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true, !s.rt.header) : nullptr;
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
     if (!rt && !ds) return false;
     if (rt) {
@@ -1228,25 +1427,32 @@ bool D3D12Backend::BindTargets(const State& s) {
         Transition(ds->res.Get(), ds->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         ds->drawn = true;
     }
-    if (rt != bound_rt_ || ds != bound_ds_) {
-        D3D12_CPU_DESCRIPTOR_HANDLE rh = rt ? Cpu(rtv_heap_.Get(), rt->view, rtv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+    motion_ = {};
+    if (ext_ && rt) motion_.on = ext_->Motion(rt, motion_.jitter, motion_.mip_bias, motion_.cutout_bias, motion_.rtv);
+    uint64_t mv = motion_.on ? motion_.rtv.ptr : 0;
+    if (rt != bound_rt_ || ds != bound_ds_ || mv != bound_motion_) {
+        D3D12_CPU_DESCRIPTOR_HANDLE rh[2] = {
+            rt ? Cpu(rtv_heap_.Get(), rt->view, rtv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{}, motion_.rtv};
         D3D12_CPU_DESCRIPTOR_HANDLE dh = ds ? Cpu(dsv_heap_.Get(), ds->view, dsv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{};
-        cl_->OMSetRenderTargets(rt ? 1 : 0, rt ? &rh : nullptr, FALSE, ds ? &dh : nullptr);
+        cl_->OMSetRenderTargets(rt ? (mv ? 2 : 1) : 0, rt ? rh : nullptr, FALSE, ds ? &dh : nullptr);
         bound_rt_ = rt;
         bound_ds_ = ds;
+        bound_motion_ = mv;
     }
     return true;
 }
 
-constexpr uint64_t kDepthCopyKey = ~0ull;  // DepthCopy's pipeline in blit_psos_
+constexpr uint64_t kDepthCopyKey = ~0ull;      // DepthCopy's pipeline in blit_psos_
+constexpr uint64_t kDepthFarCopyKey = ~1ull;   // CopyDepth's
 
-// DepthCopy's pipeline, kept in blit_psos_: writes depth only, always passing; null when it can't be made
-ID3D12PipelineState* D3D12Backend::EnsureDepthCopyPipeline() {
-    auto& pso = blit_psos_[kDepthCopyKey];
+// DepthCopy's pipeline, kept in blit_psos_: writes depth only, always passing; null when it can't be made.
+// farthest: CopyDepth's, each pixel the farthest of four
+ID3D12PipelineState* D3D12Backend::EnsureDepthCopyPipeline(bool farthest) {
+    auto& pso = blit_psos_[farthest ? kDepthFarCopyKey : kDepthCopyKey];
     if (pso) return pso.Get();
     uint64_t h;
     ID3DBlob* vs = Compile(kDepthHlsl, "vs", "vs_5_0", h);
-    ID3DBlob* ps = Compile(kDepthHlsl, "psmain", "ps_5_0", h);
+    ID3DBlob* ps = Compile(kDepthHlsl, farthest ? "psfar" : "psmain", "ps_5_0", h);
     if (!vs || !ps) return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
     p.pRootSignature = root_.Get();
@@ -1283,6 +1489,84 @@ void D3D12Backend::DrawDepthCopy(Target& src, Target& dst, ID3D12PipelineState* 
     dev_->CreateShaderResourceView(src.res.Get(), &sv, Cpu(srv_heap_.Get(), slot, srv_inc_));
     Alloc cb = Upload(256, 256);
     DrawFullScreen(pso, cb.gpu, slot);
+    dst.drawn = true;
+    bound_rt_ = bound_ds_ = nullptr;
+}
+
+constexpr uint64_t kStencilCopyKey = ~16ull;  // EnsureStencilCopyPipeline's, less the bit's number, in blit_psos_
+
+// one stencil bit drawn where the pixel shader keeps the pixel: no depth test, the bit alone written (the reference
+// all ones); null when it can't be made
+ID3D12PipelineState* D3D12Backend::EnsureStencilCopyPipeline(uint32_t bit) {
+    auto& pso = blit_psos_[kStencilCopyKey - bit];
+    if (pso) return pso.Get();
+    uint64_t h;
+    ID3DBlob* vs = Compile(kStencilHlsl, "vs", "vs_5_0", h);
+    ID3DBlob* ps = Compile(kStencilHlsl, "psbit", "ps_5_0", h);
+    if (!vs || !ps) return nullptr;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
+    p.pRootSignature = root_.Get();
+    p.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+    p.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+    p.SampleMask = UINT_MAX;
+    p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    p.RasterizerState.DepthClipEnable = TRUE;
+    p.DepthStencilState.DepthEnable = FALSE;
+    p.DepthStencilState.StencilEnable = TRUE;
+    p.DepthStencilState.StencilReadMask = 0xFF;
+    p.DepthStencilState.StencilWriteMask = UINT8(1u << bit);
+    D3D12_DEPTH_STENCILOP_DESC op{D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE,
+                                  D3D12_COMPARISON_FUNC_ALWAYS};
+    p.DepthStencilState.FrontFace = p.DepthStencilState.BackFace = op;
+    p.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    p.DSVFormat = kDepthFormat;
+    p.SampleDesc.Count = 1;
+    if (FAILED(dev_->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pso)))) return nullptr;
+    return pso.Get();
+}
+
+// src's stencil into dst's, which may be another size: the depth copy writes none of it, and the title's stencil tests
+// after the copy (Links 2004: the shadows laid over the course, kept off the golfer and off themselves) need the
+// scene's own; without it they test what dst held frames ago. Cleared, then a pass a bit (D3D12 has no portable way
+// for a pixel shader to write the stencil value itself), only for the bits src may have set (Target::stencil_bits:
+// Links 2004 uses the low three).
+void D3D12Backend::CopyStencil(Target& src, Target& dst) {
+    Transition(dst.res.Get(), dst.state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    D3D12_CPU_DESCRIPTOR_HANDLE dh = Cpu(dsv_heap_.Get(), dst.view, dsv_inc_);
+    cl_->ClearDepthStencilView(dh, D3D12_CLEAR_FLAG_STENCIL, 0, 0, 0, nullptr);
+    uint32_t bits = src.stencil_bits;
+    LOG_FIRST(1, "d3d12: the stencil copy takes the bits %02X, a pass each", bits);
+    dst.stencil_bits = uint8_t(bits);
+    dst.drawn = true;
+    if (!bits) {
+        bound_rt_ = bound_ds_ = nullptr;
+        return;
+    }
+    Transition(src.res.Get(), src.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    uint32_t slot = AllocSrvSlots(1);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = kStencilRead;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    sv.Texture2D.PlaneSlice = 1;
+    dev_->CreateShaderResourceView(src.res.Get(), &sv, Cpu(srv_heap_.Get(), slot, srv_inc_));
+    cl_->OMSetRenderTargets(0, nullptr, FALSE, &dh);
+    SetFullViewport(dst.w, dst.h);
+    cl_->OMSetStencilRef(0xFF);  // the title's own is set again by its next draw (DrawFullScreen clears binds_)
+    for (uint32_t bit = 0; bit < kStencilBits; bit++) {
+        if (!((bits >> bit) & 1)) continue;
+        ID3D12PipelineState* pso = EnsureStencilCopyPipeline(bit);
+        if (!pso) {
+            LOG_FIRST(1, "d3d12: the stencil copy's pipeline could not be made, the stencil is left clear");
+            break;
+        }
+        Alloc cb = Upload(256, 256);
+        uint32_t b[4] = {1u << bit, 0, 0, 0};
+        std::memcpy(cb.cpu, b, sizeof(b));
+        DrawFullScreen(pso, cb.gpu, slot);
+    }
     dst.drawn = true;
     bound_rt_ = bound_ds_ = nullptr;
 }
@@ -1612,6 +1896,21 @@ D3D12_COMPARISON_FUNC ReversedCmp(uint32_t v) {
     return D3D12_COMPARISON_FUNC(mirror[Cmp(v) - 1] + 1);
 }
 
+// the stencil bits a draw may set (Target::stencil_bits): its reference's under the write mask where an outcome
+// replaces, all of the write mask where one counts or inverts, none where they keep or zero
+uint32_t StencilBitsSet(const PsoKey& k, uint32_t ref) {
+    uint32_t bits = 0;
+    for (uint32_t op : {k.sfail, k.szfail, k.spass}) {
+        switch (StencilOp(op)) {
+            case D3D12_STENCIL_OP_KEEP:
+            case D3D12_STENCIL_OP_ZERO: break;
+            case D3D12_STENCIL_OP_REPLACE: bits |= ref; break;
+            default: bits |= 0xFF; break;
+        }
+    }
+    return bits & k.swmask & 0xFF;
+}
+
 void FillDepthStencilDesc(const PsoKey& k, D3D12_DEPTH_STENCIL_DESC& ds) {
     ds.DepthEnable = k.zen;
     ds.DepthWriteMask = k.zwrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
@@ -1649,14 +1948,43 @@ void D3D12Backend::FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps,
     d.PrimitiveTopologyType = TopologyType(k.topo);
     d.NumRenderTargets = k.has_rt ? 1 : 0;
     d.RTVFormats[0] = k.has_rt ? DXGI_FORMAT(k.rtfmt) : DXGI_FORMAT_UNKNOWN;
+    if (k.has_rt && k.motion) {
+        // motion and the draw's mark and marked depth where it lays down a surface: it writes depth, or it is opaque
+        // and writes colour (a sky); blended effects over a surface and stencil volumes leave the surface's motion, and
+        // may only raise its mark and marked depth (a see-through surface the extension marked, over what is under it)
+        d.NumRenderTargets = 2;
+        d.RTVFormats[1] = kMotionFormat;
+        d.BlendState.IndependentBlendEnable = TRUE;
+        auto& m = d.BlendState.RenderTarget[1];
+        if (k.zwrite || (!k.blend && k.wmask)) {
+            m.BlendEnable = FALSE;
+            m.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        } else {
+            m.BlendEnable = TRUE;
+            m.SrcBlend = m.DestBlend = m.SrcBlendAlpha = m.DestBlendAlpha = D3D12_BLEND_ONE;
+            m.BlendOp = m.BlendOpAlpha = D3D12_BLEND_OP_MAX;
+            m.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_BLUE | D3D12_COLOR_WRITE_ENABLE_ALPHA;
+        }
+    }
     d.DSVFormat = k.has_ds ? kDepthFormat : DXGI_FORMAT_UNKNOWN;
     d.SampleDesc.Count = 1;
+    if (k.stream) {
+        // StreamVertex: the motion's current position (x, y, w), then a stage's tc.xy; still drawn (stream 0
+        // rasterized)
+        static const D3D12_SO_DECLARATION_ENTRY kEntries[4][2] = {
+            {{0, "TEXCOORD", 6, 0, 3, 0}, {0, "TEXCOORD", 0, 0, 2, 0}},
+            {{0, "TEXCOORD", 6, 0, 3, 0}, {0, "TEXCOORD", 1, 0, 2, 0}},
+            {{0, "TEXCOORD", 6, 0, 3, 0}, {0, "TEXCOORD", 2, 0, 2, 0}},
+            {{0, "TEXCOORD", 6, 0, 3, 0}, {0, "TEXCOORD", 3, 0, 2, 0}}};
+        static const UINT kStride = sizeof(StreamVertex);
+        d.StreamOutput = {kEntries[(k.stream - 1) & 3], 2, &kStride, 1, 0};
+    }
 }
 
 // A point sprite is a square of the program's point size in console pixels (oPts, which SpriteSizeHlsl passes in
 // tc3.x) with the sprite's coordinates across it, 0 to 1 from the top left, as the console makes them for stage 3.
-std::string SpriteHlsl() {
-    std::string s = PointHlsl();
+std::string SpriteHlsl(bool motion) {
+    std::string s = PointHlsl(motion);
     s.erase(s.find("[maxvertexcount"));
     return s + R"([maxvertexcount(4)]
 void main(point VOut v[1], inout TriangleStream<VOut> strip) {
@@ -1676,9 +2004,9 @@ void main(point VOut v[1], inout TriangleStream<VOut> strip) {
 
 // a point is drawn as its whole console pixel, or a sprite as its square, by a geometry shader, solid, front facing
 // and never culled
-void D3D12Backend::ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, bool sprite) {
+void D3D12Backend::ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, bool sprite, bool motion) {
     uint64_t hash;
-    ID3DBlob* gs = Compile(sprite ? SpriteHlsl() : PointHlsl(), "main", "gs_5_0", hash);
+    ID3DBlob* gs = Compile(sprite ? SpriteHlsl(motion) : PointHlsl(motion), "main", "gs_5_0", hash);
     if (!gs) return;
     d.GS = {gs->GetBufferPointer(), gs->GetBufferSize()};
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -1713,7 +2041,7 @@ ID3D12PipelineState* D3D12Backend::EnsurePipeline(const PsoKey& k, ID3DBlob* vs,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
     d.InputLayout = {el, n};
     FillPipelineDesc(k, vs, ps, d);
-    if (k.topo == uint32_t(Topology::Points)) ExpandPoints(d, k.sprite);
+    if (k.topo == uint32_t(Topology::Points)) ExpandPoints(d, k.sprite, k.motion);
     ComPtr<ID3D12PipelineState> pso;
     g_perf.psos++;
     HRESULT hr = dev_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
@@ -1958,7 +2286,13 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     const Tex& drawn = tx.swap ? *tx.swap : tx;
     FillTextureView(drawn, d, stages.sv[stage]);
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
-    if (ext_) ext_->Sampled(d, nullptr, tx.flags, info);
+    if (ext_) {
+        ext_->Sampled(d, nullptr, tx.flags, info);
+        if (ext_->Blank(d))
+            stages.sv[stage].Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+                D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
+                D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+    }
     return drawn.res.Get();
 }
 
@@ -2104,7 +2438,16 @@ D3D12_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
 uint32_t D3D12Backend::EnsureStageSamplers(const State& s, const DrawTextures& stages, bool clamp, bool fixed) {
     D3D12_SAMPLER_DESC sd[4];
     uint32_t aniso = app::Get().aniso;
-    for (int i = 0; i < 4; i++) sd[i] = StageSampler(s, i, stages, clamp, fixed, aniso);
+    bool lit = ext_ && ext_->ShadowMapsLit();
+    for (int i = 0; i < 4; i++) {
+        sd[i] = StageSampler(s, i, stages, clamp, fixed, aniso);
+        // the extension's shadows in place of the title's: its shadow map lookups always pass, lit
+        if (lit && stages.info[i].shadow) sd[i].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        // Extension::Motion's bias (an alpha tested draw's its own), on the stages that have mip levels to choose from
+        float bias = s.simple[kMAlphaTestEnable >> 2] ? motion_.cutout_bias : motion_.mip_bias;
+        if (motion_.on && bias != 0 && !stages.info[i].shadow && sd[i].MaxLOD > sd[i].MinLOD)
+            sd[i].MipLODBias = std::clamp(sd[i].MipLODBias + bias, -16.0f, 15.99f);
+    }
     uint64_t key = Hash(sd, sizeof(sd));
     auto it = samplers_.find(key);
     if (it != samplers_.end()) return it->second;
@@ -2148,6 +2491,7 @@ constexpr uint64_t kDeclarationSalt = 0x10000;    // fixed function seed, above 
 constexpr uint64_t kPretransformedSalt = 0x5A5A;  // screen space fixed function vertices, apart from untransformed
 constexpr uint64_t kQuadSalt = 0xC3C30000;        // the QuadHlsl variant, apart from the plain shader
 constexpr uint64_t kSpriteSalt = 0x3C3C0000;      // the SpriteSizeHlsl variant
+constexpr uint64_t kMotionSalt = 0x6D6F74696F6E0000ull;  // the variant writing motion vectors, vertex and pixel
 
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
     uint64_t seed = sh.prog ? s.vs->hash ^ a.regs : Hash(&s.vs_handle, 4, a.regs | kDeclarationSalt);
@@ -2155,16 +2499,17 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (!sh.prog && a.pretransformed) vkey ^= kPretransformedSalt;
     if (sh.quad) vkey ^= kQuadSalt;
     if (sh.sprite) vkey ^= kSpriteSalt;
+    if (sh.motion) vkey ^= kMotionSalt;
     if (!sh.prog) vkey = Hash(&sh.fk, sizeof(sh.fk), vkey);
     return vkey;
 }
 
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (sh.prog) {
-        std::string src = VertexProgramHlsl(s.vs->program, a.regs, a.decode);
+        std::string src = VertexProgramHlsl(s.vs->program, a.regs, a.decode, sh.motion);
         return sh.sprite ? SpriteSizeHlsl(std::move(src)) : src;
     }
-    return FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
+    return FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk, sh.motion);
 }
 
 // sets sh.vh and sh.vs_code, compiling the shader on a cache miss
@@ -2180,8 +2525,8 @@ void D3D12Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawSh
     shader_src_[sh.vkey] = sh.vh;
     // into the list of shaders compiled ahead of their first use from the next start on
     if (!sh.vs_code) return;
-    if (sh.prog) warm::RecordProgram(sh.vh, s.vs->program, a.regs, a.decode, sh.sprite, sh.quad);
-    else warm::RecordFixed(sh.vh, a.regs, a.pretransformed, a.decode, sh.fk, sh.quad);
+    if (sh.prog) warm::RecordProgram(sh.vh, s.vs->program, a.regs, a.decode, sh.sprite, sh.quad, sh.motion);
+    else warm::RecordFixed(sh.vh, a.regs, a.pretransformed, a.decode, sh.fk, sh.quad, sh.motion);
 }
 
 bool D3D12Backend::BindStageTexturesAndTargets(const State& s, DrawTextures& stages) {
@@ -2203,15 +2548,16 @@ constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
 // sets sh.ph and sh.ps_code, compiling the shader on a cache miss
 void D3D12Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
     // pixel shaders share the map with vertex shaders, the salt keeps their keys apart
-    auto pit = shader_src_.find(sh.pkey ^ kPixelKeySalt);
+    uint64_t key = sh.pkey ^ kPixelKeySalt ^ (sh.motion ? kMotionSalt : 0);
+    auto pit = shader_src_.find(key);
     if (pit != shader_src_.end()) {
         sh.ps_code = blobs_[pit->second].Get();
         sh.ph = pit->second;
         return;
     }
-    sh.ps_code = Compile(PixelHlsl(pk), "main", "ps_5_0", sh.ph);
-    shader_src_[sh.pkey ^ kPixelKeySalt] = sh.ph;
-    if (sh.ps_code) warm::RecordPixel(sh.ph, pk);
+    sh.ps_code = Compile(PixelHlsl(pk, sh.motion), "main", "ps_5_0", sh.ph);
+    shader_src_[key] = sh.ph;
+    if (sh.ps_code) warm::RecordPixel(sh.ph, pk, sh.motion);
 }
 
 void KeyBlend(const State& s, PsoKey& k) {
@@ -2278,6 +2624,7 @@ void D3D12Backend::BuildPipelineKey(const State& s, const Assembled& a, uint64_t
     k.has_rt = bound_rt_ != nullptr;
     k.has_ds = bound_ds_ != nullptr;
     k.rtfmt = bound_rt_ ? bound_rt_->fmt : 0;
+    k.motion = bound_rt_ && bound_motion_;
     KeyBlend(s, k);
     if (k.has_ds) KeyDepthStencil(s, a, k);
     KeyRasterizer(s, a, k);
@@ -2532,8 +2879,9 @@ uint8_t* D3D12Backend::UploadVertexConstants(const State& s) {
 
 void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
                                    GuestExtent size, DrawConstants& c) {
-    // the extension edits the uploaded copy, so its draws always get their own
-    bool same = !ext_ && last_vsc_gpu_ && !std::memcmp(last_vsc_.data(), s.vsc.data(), sizeof(s.vsc));
+    // an extension that edits the uploaded copy gets its own for every draw
+    bool same = (!ext_ || !ext_->EditsVertexConstants()) && last_vsc_gpu_ &&
+                !std::memcmp(last_vsc_.data(), s.vsc.data(), sizeof(s.vsc));
     uint8_t* vsc = same ? nullptr : UploadVertexConstants(s);
     FillSurfaceConstants(s, size, c);
     // by hand (Links 2004): the stipple in console pixels
@@ -2563,6 +2911,177 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     if (last_dc_gpu_ != binds_.dc) cl_->SetGraphicsRootConstantBufferView(1, last_dc_gpu_);
     binds_.vsc = last_vsc_gpu_;
     binds_.dc = last_dc_gpu_;
+    if (k.motion) UploadMotionConstants(s, c);
+}
+
+// a draw's constants, for MotionHistory::same: 64 bits at a time, quicker than Hash's bytes
+uint64_t ConstantsHash(const MotionConstants& m) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&m);
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (size_t i = 0; i + 8 <= offsetof(MotionConstants, jitter); i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x100000001B3ull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+// a constant register of a snap: vsc's 0 to 191, wvp's rows 192 to 195
+static const float* MotionRegister(const MotionConstants& m, uint32_t r) { return r < 192 ? m.vsc[r] : m.wvp + (r - 192) * 4; }
+
+constexpr uint32_t kMotionRegisters = 196;  // MotionRegister's: vsc's 192, wvp's 4 rows
+
+// a snap's sum of the registers in regs, every component (MotionHistory::order)
+static float MotionSum(const MotionConstants& m, const std::vector<uint16_t>& regs) {
+    float sum = 0;
+    for (uint16_t r : regs) {
+        const float* a = MotionRegister(m, r);
+        sum += a[0] + a[1] + a[2] + a[3];
+    }
+    return sum;
+}
+
+// a map of vectors emptied for the next frame without freeing them: a key's vector is cleared and kept while it was
+// used since the last time (its capacity reused, no allocation as the same meshes are drawn again); a key left empty
+// that long is dropped, so keys gone from the scene go two frames on
+template <class Map>
+static void ClearKeepingCapacity(Map& m) {
+    for (auto it = m.begin(); it != m.end();) {
+        if (it->second.empty()) {
+            it = m.erase(it);
+        } else {
+            it->second.clear();
+            ++it;
+        }
+    }
+}
+
+// a history emptied for the frame it records next, its storage kept for reuse
+void D3D12Backend::MotionReset(MotionHistory& h) {
+    ClearKeepingCapacity(h.draws);
+    h.same.Clear();
+    h.snaps.clear();
+}
+
+// for each key drawn more than once in the frame, the registers its draws differ in: what tells one copy of a mesh
+// (a tree among hundreds of the same) from another. Each copy is compared with the first front to back, one snap
+// after another through memory; then its copies in order of those registers' sums, for MotionNearest.
+void D3D12Backend::MotionVaries(MotionHistory& h) {
+    ClearKeepingCapacity(h.varies);
+    ClearKeepingCapacity(h.order);
+    for (const auto& [key, list] : h.draws) {
+        if (list.size() < 2) continue;
+        std::bitset<kMotionRegisters> differ;
+        const MotionConstants& first = h.snaps[list[0]];
+        for (size_t k = 1; k < list.size() && !differ.all(); k++) {
+            const MotionConstants& other = h.snaps[list[k]];
+            for (uint32_t r = 0; r < kMotionRegisters; r++)
+                if (!differ[r] && std::memcmp(MotionRegister(first, r), MotionRegister(other, r), 16)) differ.set(r);
+        }
+        std::vector<uint16_t>& regs = h.varies[key];
+        for (uint32_t r = 0; r < kMotionRegisters; r++)
+            if (differ[r]) regs.push_back(uint16_t(r));
+        if (regs.empty()) continue;
+        std::vector<std::pair<float, uint32_t>>& order = h.order[key];
+        order.reserve(list.size());
+        for (size_t k = 0; k < list.size(); k++) order.emplace_back(MotionSum(h.snaps[list[k]], regs), uint32_t(k));
+        std::sort(order.begin(), order.end());
+    }
+}
+
+// The last frame's draw of the same key nearest this one in the registers its copies differ in, or null for none
+// near enough (a copy new this frame). Many copies of one mesh are drawn in an order that changes as copies come into
+// view and leave it (the distant trees in a flyover): matched in turn, nth to nth, the copies after a change took
+// another copy's last position, their motion vectors were wrong, and the upscalers' history smeared them into a
+// shimmer. A copy's own registers change only by the camera's step from one frame to the next, far less than they
+// differ from another copy's. The nth is measured first, so that among equals the order still decides; then the
+// others outward from this draw's sum in MotionHistory::order, until the sums alone are further than the best.
+const MotionConstants* D3D12Backend::MotionNearest(uint64_t key, const MotionConstants& m, uint32_t nth) {
+    auto it = motion_last_.draws.find(key);
+    if (it == motion_last_.draws.end() || it->second.empty()) return nullptr;
+    const std::vector<uint32_t>& list = it->second;
+    if (list.size() == 1) return &motion_last_.snaps[list[0]];
+    auto vr = motion_last_.varies.find(key);
+    if (vr == motion_last_.varies.end() || vr->second.empty())
+        return &motion_last_.snaps[list[std::min<size_t>(nth, list.size() - 1)]];
+    const std::vector<uint16_t>& regs = vr->second;
+    float size = 0, sum = MotionSum(m, regs);
+    for (uint16_t r : regs) {
+        const float* a = MotionRegister(m, r);
+        for (int k = 0; k < 4; k++) size += std::fabs(a[k]);
+    }
+    // the L1 distance to the draw at place at, given up once it reaches bound
+    auto distance = [&](size_t at, float bound) {
+        const MotionConstants& o = motion_last_.snaps[list[at]];
+        float d = 0;
+        for (uint16_t r : regs) {
+            const float* a = MotionRegister(m, r);
+            const float* b = MotionRegister(o, r);
+            for (int k = 0; k < 4; k++) d += std::fabs(a[k] - b[k]);
+            if (d >= bound) break;
+        }
+        return d;
+    };
+    size_t best = std::min<size_t>(nth, list.size() - 1);
+    float best_d = distance(best, FLT_MAX);
+    auto measure = [&](size_t at) {
+        if (at == best) return;
+        float d = distance(at, best_d);
+        if (d < best_d) {
+            best_d = d;
+            best = at;
+        }
+    };
+    auto ord = motion_last_.order.find(key);
+    if (ord != motion_last_.order.end() && ord->second.size() == list.size()) {
+        // a sum further from this one's than the best distance (with room for the sums' rounding) is further away
+        const std::vector<std::pair<float, uint32_t>>& o = ord->second;
+        float slack = 1e-5f * (std::fabs(sum) + 1.0f);
+        auto beyond = [&](float gap) { return gap > best_d * 1.001f + slack; };
+        size_t up = size_t(std::lower_bound(o.begin(), o.end(), std::make_pair(sum, 0u)) - o.begin()), down = up;
+        bool more_up = true, more_down = true;
+        while (more_up || more_down) {
+            if (more_up) {
+                if (up >= o.size() || beyond(o[up].first - sum)) more_up = false;
+                else measure(o[up++].second);
+            }
+            if (more_down) {
+                if (down == 0 || beyond(sum - o[down - 1].first)) more_down = false;
+                else measure(o[--down].second);
+            }
+        }
+    } else {
+        for (size_t at = 0; at < list.size(); at++) measure(at);
+    }
+    constexpr float kNear = 0.1f;  // of the registers' own size: farther, a copy new this frame
+    if (best_d > kNear * std::max(size, 1e-6f)) return nullptr;
+    return &motion_last_.snaps[list[best]];
+}
+
+// b2 of a draw writing motion vectors: the constants the same draw had last frame. A draw whose constants are the
+// very ones a draw of the same geometry and program had (all of them, when the camera holds still) moved nowhere;
+// else it is matched to the last frame's draw of the same nearest it in the constants its copies differ in
+// (MotionNearest), and a draw new this frame moved nowhere. This frame's go into motion_now_ for the next. The
+// constants are the title's (s.vsc), not an extension's edits.
+void D3D12Backend::UploadMotionConstants(const State& s, const DrawConstants& c) {
+    std::vector<uint32_t>& now = motion_now_.draws[motion_key_];
+    uint32_t nth = uint32_t(now.size());
+    uint32_t index = uint32_t(motion_now_.snaps.size());
+    now.push_back(index);
+    MotionConstants& m = motion_now_.snaps.emplace_back();
+    std::memcpy(m.vsc, s.vsc.data(), sizeof(m.vsc));
+    std::memcpy(m.wvp, c.wvp, sizeof(m.wvp));
+    uint64_t same = motion_key_ ^ ConstantsHash(m) * 0xC2B2AE3D27D4EB4Full;
+    motion_now_.same.Insert(same);
+    const MotionConstants* last = &m;
+    if (!motion_last_.same.Contains(same)) {
+        if (const MotionConstants* nearest = MotionNearest(motion_key_, m, nth)) last = nearest;
+    }
+    Alloc pv = Upload(sizeof(MotionConstants), 256);
+    std::memcpy(pv.cpu, last, offsetof(MotionConstants, jitter));
+    std::memcpy(pv.cpu + offsetof(MotionConstants, jitter), motion_.jitter, sizeof(motion_.jitter));
+    cl_->SetGraphicsRootConstantBufferView(4, pv.gpu);
 }
 
 void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
@@ -2583,13 +3102,40 @@ void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
 constexpr int kVsConstants = 192;
 constexpr int kVsConstantBias = 96;
 
-void D3D12Backend::CaptureInputs(const State& s, const Assembled& a, const DrawConstants& c) {
+void D3D12Backend::CaptureInputs(const State& s, const Assembled& a, const DrawConstants& c, size_t most) {
     fprintf(cap_, "\n     verts");
     uint32_t n = 0;
     for (int r = 0; r < 16; r++) n += (a.regs >> r) & 1;
-    for (size_t v = 0; v < std::min<size_t>(4, n ? a.vertices.size() / (n * 4) : 0); v++) {
+    for (size_t v = 0; v < std::min<size_t>(most, n ? a.vertices.size() / (n * 4) : 0); v++) {
         fprintf(cap_, " [");
         for (uint32_t k = 0; k < n * 4; k++) fprintf(cap_, " %g", a.vertices[v * n * 4 + k]);
+        fprintf(cap_, " ]");
+    }
+    // the guest's own vertices, read raw: each register's floats, or its packed dword in hex (a D3DCOLOR)
+    for (size_t v = 0; a.vertices.empty() && v < std::min<size_t>(most, a.vertex_count); v++) {
+        fprintf(cap_, " [");
+        for (int r = 0; r < 16; r++) {
+            if (!((a.regs >> r) & 1)) continue;
+            const VertexElement& e = a.elements[size_t(r)];
+            const VertexBuffer& b = a.buffers[e.buffer];
+            uint32_t floats = e.format == DXGI_FORMAT_R32G32B32A32_FLOAT ? 4
+                              : e.format == DXGI_FORMAT_R32G32B32_FLOAT  ? 3
+                              : e.format == DXGI_FORMAT_R32G32_FLOAT     ? 2
+                              : e.format == DXGI_FORMAT_R32_FLOAT        ? 1
+                                                                         : 0;
+            size_t at = v * b.stride + e.offset, size = floats ? floats * 4 : 4;
+            if (!b.src || at + size > b.bytes) continue;
+            float f[4];
+            uint32_t w;
+            if (floats) {
+                std::memcpy(f, b.src + at, size);
+                for (uint32_t k = 0; k < floats; k++) fprintf(cap_, " %g", f[k]);
+            } else {
+                std::memcpy(&w, b.src + at, 4);
+                fprintf(cap_, " %08X", w);
+            }
+            fprintf(cap_, " |");
+        }
         fprintf(cap_, " ]");
     }
     for (int r = 0; r < kVsConstants; r++) {
@@ -2613,12 +3159,21 @@ void D3D12Backend::CaptureDraw(const State& s, uint32_t prim, uint32_t count, co
             cap_i_++, s.rt.data, bound_ds_ ? s.zs.data : 0, prim, count, s.vs_handle, s.ps ? s.ps->handle : 0, k.blend,
             k.src, k.dst, k.zen, k.zfunc, k.zwrite, k.zbias, k.zslope, k.cull, k.wmask, c.pc[0][0], c.pc[0][1],
             c.pc[0][2], c.pc[0][3]);
+    // the stencil test, and a visibility test's count, where the draw has them
+    if (k.sten) {
+        fprintf(cap_, " sten %X ref %X mask %X %X op %X %X %X", k.sfunc, SimpleState(s, kMStencilRef) & 0xFF, k.smask,
+                k.swmask, k.sfail, k.szfail, k.spass);
+    }
+    if (s.simple[kMCountEnable >> 2]) fprintf(cap_, " counted");
     CaptureTextures(s, stages);
 }
 
-// small draws: their inputs and constants; then ends the draw's line
+// small draws: their inputs and constants; then ends the draw's line. Untextured fixed function draws of a few dozen
+// vertices (decals laid on the ground, such as the pin's shadow) with all of their vertices.
+constexpr uint32_t kCapturedDecalVertices = 32;
 void D3D12Backend::EndDrawCapture(const State& s, const Assembled& a, uint32_t count, const DrawConstants& c) {
-    if (count <= kQuadVertices) CaptureInputs(s, a, c);
+    bool decal = !s.textures[0] && !(s.vs_handle & 1) && count <= kCapturedDecalVertices;
+    if (count <= kQuadVertices || decal) CaptureInputs(s, a, c, decal ? kCapturedDecalVertices : 4);
     fputc('\n', cap_);
 }
 
@@ -2930,7 +3485,6 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     }
     PerfScope perf_draw{g_perf.draw};
     g_perf.draws++;
-    ReportDrawOutcomes();
     g_outcomes.calls++;
     if (cap_) CapStep(s.rt);
     if (DepthCopy(s)) {
@@ -2939,6 +3493,10 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     }
     DrawEnd draw_end{ext_};
     if (ext_) ext_->BeginDraw(s);
+    if (ext_ && ext_->Skips()) {
+        g_outcomes.extension++;
+        return;
+    }
     Assembled& a = asm_;
     if (!AssembleDraw(s, prim, start, count, indices, a)) {
         g_outcomes.assemble++;
@@ -2950,13 +3508,24 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         g_outcomes.targets++;
         return;
     }
-    if (ext_ && ext_->Bound(*this, s, bound_rt_, bound_ds_, a.pretransformed) && !BindTargets(s)) {
-        g_outcomes.extension++;
-        return;
+    if (ext_ && ext_->Bound(*this, s, bound_rt_, bound_ds_, a.pretransformed)) {
+        // it recorded on the list (a pass, the upscaler, a depth copy): none of the draw's state is known to be set
+        binds_ = {};
+        if (!BindTargets(s)) {
+            g_outcomes.extension++;
+            return;
+        }
     }
 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
+    sh.motion = bound_motion_ != 0;
+    if (sh.motion) {
+        // what the draw draws, to find it again next frame
+        uint64_t what[8] = {s.vs_handle, s.streams[0].vb, s.streams[1].vb, s.index_data, s.base_vertex, prim, start,
+                            count};
+        motion_key_ = Hash(what, sizeof(what));
+    }
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
@@ -2965,6 +3534,11 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     DrawTextures stages;
     if (!BindStageTexturesAndTargets(s, stages)) {
         g_outcomes.textures++;
+        return;
+    }
+    // the shaders were chosen for the targets bound before the textures' copies: the same, or no draw
+    if (sh.motion != (bound_motion_ != 0)) {
+        g_outcomes.targets++;
         return;
     }
     PixelKey pk = MakePixelKey(s, stages.info);
@@ -2976,16 +3550,27 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         return;
     }
 
-    // pipeline
+    // pipeline; the triangles of a draw with motion streamed out when the extension takes them
     PsoKey k;
     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
     k.sprite = sh.sprite;
+    if (ext_ && sh.motion && a.topology == Topology::Triangles && !a.pretransformed) {
+        uint32_t n = a.index_count ? a.index_count : a.draw_count;
+        uint32_t triangles = a.strip ? (n > 2 ? n - 2 : 0) : n / 3;
+        uint32_t coords = 0;
+        k.stream = triangles && ext_->Stream(s, triangles, coords) ? 1 + (coords & 3) : 0;
+    }
     ID3D12PipelineState* pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
+    if (!pso && k.stream) {
+        // drawn without streaming out rather than not at all (the extension leaves out a draw never targeted)
+        LOG_FIRST(4, "d3d12: a pipeline streaming out could not be made, the draw is drawn without");
+        k.stream = 0;
+        pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
+    }
     if (!pso) {
         g_outcomes.pipeline++;
         return;
     }
-    if (ext_) binds_ = {};  // the extension may set anything
     if (pso != binds_.pso) cl_->SetPipelineState(pso);
     binds_.pso = pso;
 
@@ -2994,7 +3579,6 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
     UploadConstants(s, sh, k, stages, size, c);
-    if (ext_) binds_ = {};
 
     if (cap_) {
         CaptureDraw(s, prim, count, k, c, stages);
@@ -3006,11 +3590,22 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     SetTextureViewsAndSamplers(s, a, stages);
     SetViewportScissor(s, size.w);
     SetBlendFactorStencilRef(s);
+    if (k.sten && bound_ds_)
+        bound_ds_->stencil_bits |= uint8_t(StencilBitsSet(k, SimpleState(s, kMStencilRef) & 0xFF));
 
-    // geometry, counted while the title runs a visibility test
+    // geometry, counted while the title runs a visibility test, and streamed out
+    D3D12_STREAM_OUTPUT_BUFFER_VIEW so{};
+    if (k.stream) {
+        ext_->StreamTarget(*this, binds_.views, so);
+        cl_->SOSetTargets(0, 1, &so);
+    }
     uint32_t query = BeginCountedDraw(s);
     DrawGeometry(a);
     EndCountedDraw(query);
+    if (k.stream) {
+        so = {};
+        cl_->SOSetTargets(0, 1, &so);
+    }
     g_outcomes.drawn++;
 }
 
@@ -3041,6 +3636,12 @@ void D3D12Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
         float reversed = 1 - std::clamp(c.z, 0.0f, 1.0f);
         cl_->ClearDepthStencilView(Cpu(dsv_heap_.Get(), t.view, dsv_inc_), cf, reversed, UINT8(c.stencil),
                                    UINT(rs.size()), rs.data());
+        if (c.flags & kClearStencil) {
+            // the whole target cleared leaves only the clear's bits; part of it adds them to what may be set already
+            bool whole = rs.size() == 1 && rs[0].left == 0 && rs[0].top == 0 && rs[0].right == LONG(t.w) &&
+                         rs[0].bottom == LONG(t.h);
+            t.stencil_bits = uint8_t((whole ? 0u : t.stencil_bits) | (c.stencil & 0xFF));
+        }
     } else {
         // pixels the CPU wrote before this clear go in first, a later upload would paint over the clear
         if (LatchCpuWrite(t)) UploadTarget(t, s.rt);
@@ -3100,8 +3701,10 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         fprintf(cap_, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_i_++, s.rt.data, s.zs.data, flags,
                 color, z);
     }
+    DrawEnd clear_end{ext_};
+    if (ext_) ext_->BeginClear(s, flags);
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
-    Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
+    Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true, !s.rt.header) : nullptr;
     uint32_t gw;
     uint32_t gh;
     SurfaceSize(rt ? s.rt : s.zs, gw, gh);
@@ -3313,6 +3916,32 @@ void D3D12Backend::ResizeSwap() {
     bb_h_ = h;
 }
 
+// the extension wants the other kind of swap chain (frame generation picked: FSR's own, or the usual one): the GPU
+// let finish, the back buffers and the extension's hold let go, then the old swap chain itself (a window has only
+// one), and a new one made as at the start
+void D3D12Backend::RemakeSwap() {
+    HWND hwnd = static_cast<HWND>(app::Window());
+    Flush();
+    for (auto& f : frames_) {
+        if (f.fence) WaitFence(f.fence);
+    }
+    for (auto& b : bb_) b.Reset();
+    ext_->SwapChainGoing();
+    swap_.Reset();
+    // the old one may take a moment to let go of the window
+    bool made = CreateSwapChain(hwnd);
+    for (int i = 0; !made && i < 5; i++) {
+        Sleep(50);
+        made = CreateSwapChain(hwnd);
+    }
+    if (!made) {
+        LOGE("d3d12: the swap chain could not be made again");
+        return;
+    }
+    CreateBackBufferViews();
+    LOGR("d3d12: the swap chain made again, %ux%u", bb_w_, bb_h_);
+}
+
 void D3D12Backend::FinishCapture(const Surface& front) {
     CapStep(Surface{});
     if (Target* f = FindTarget(front, false)) CapSave(*f, "final");
@@ -3373,10 +4002,17 @@ void D3D12Backend::BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE rh) {
     Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     // anti-aliasing at the frame's own size, before it is scaled; its passes leave their own targets bound
     DXGI_FORMAT fmt = t.fmt;
-    ID3D12Resource* src = aa_.Apply(*this, t.res.Get(), fmt, t.w, t.h, app::Get().anti_aliasing);
+    uint32_t aa = ext_ && ext_->Antialiased() ? 0 : app::Get().anti_aliasing;
+    ID3D12Resource* src = aa_.Apply(*this, t.res.Get(), fmt, t.w, t.h, aa);
     cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
-    // 4:3, 16:9, or an ultrawide output's own shape (app::DisplayAspect)
+    uint32_t rect[4];
+    BlitShown(src, fmt, rect);
+}
+
+// src over the bound target the size of the back buffer as the frame is shown: 4:3, 16:9, or an ultrawide output's
+// own shape (app::DisplayAspect), through the gamma ramp; rect gets where it lies (x, y, w, h)
+void D3D12Backend::BlitShown(ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t rect[4]) {
     float aspect = app::DisplayAspect();
     float w = float(bb_w_);
     float h = float(bb_h_);
@@ -3391,6 +4027,52 @@ void D3D12Backend::BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE rh) {
     cl_->RSSetScissorRects(1, &scissor);
     binds_ = {};
     Blit(src, fmt, uv, {.gamma = gamma_});
+    rect[0] = uint32_t(std::lround(vp.TopLeftX));
+    rect[1] = uint32_t(std::lround(vp.TopLeftY));
+    rect[2] = std::min(bb_w_ - rect[0], uint32_t(std::lround(vw)));
+    rect[3] = std::min(bb_h_ - rect[1], uint32_t(std::lround(vh)));
+}
+
+// the extension's picture of the frame without its HUD (frame generation), drawn to the back buffer's size as
+// BlitFrame draws the frame, without the port's own windows (RenderUi); null without one
+ID3D12Resource* D3D12Backend::DrawHudLess(uint32_t rect[4]) {
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    ID3D12Resource* src = ext_ ? ext_->HudLess(fmt) : nullptr;
+    if (!src) return nullptr;
+    // after the port's windows (RenderUi): ImGui left its own descriptor heap and root signature on the list, which
+    // the blit's tables would be set against
+    Restore();
+    D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), kRtvCount + kFrames, rtv_inc_);
+    if (!hudless_ || hudless_w_ != bb_w_ || hudless_h_ != bb_h_) {
+        if (hudless_) Release(std::move(hudless_));
+        hudless_ = nullptr;
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC td = Texture2DDesc(kBgra, bb_w_, bb_h_);
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_CLEAR_VALUE cv{};
+        cv.Format = kBgra;
+        cv.Color[3] = 1;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                 &cv, IID_PPV_ARGS(&hudless_)))) {
+            LOG_FIRST(1, "d3d12: the frame without its HUD (%ux%u) could not be made", bb_w_, bb_h_);
+            hudless_ = nullptr;
+            return nullptr;
+        }
+        hudless_->SetName(L"hudless");
+        hudless_state_ = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        hudless_w_ = bb_w_;
+        hudless_h_ = bb_h_;
+        dev_->CreateRenderTargetView(hudless_.Get(), nullptr, rh);
+    }
+    Transition(hudless_.Get(), hudless_state_, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    float black[4] = {0, 0, 0, 1};
+    cl_->ClearRenderTargetView(rh, black, 0, nullptr);
+    cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    BlitShown(src, fmt, rect);
+    Transition(hudless_.Get(), hudless_state_,
+               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    return hudless_.Get();
 }
 
 void D3D12Backend::RenderUi() {
@@ -3447,6 +4129,88 @@ void D3D12Backend::ResetFrame() {
     f.srv = 0;
     cl_->Reset(f.alloc.Get(), nullptr);
     Begin();
+    BeginGpuTime();
+}
+
+// perf diagnostic (diag::Perf): the GPU's time a frame and the video memory in use, for LogPerf
+void D3D12Backend::StartGpuTimes() {
+    if (!diag::Perf()) return;
+    UINT64 freq = 0;
+    if (FAILED(queue_->GetTimestampFrequency(&freq)) || !freq) return;
+    D3D12_QUERY_HEAP_DESC qh{};
+    qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qh.Count = kFrames * kGpuMarks;
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC rd = BufferDesc(kFrames * kGpuMarks * sizeof(uint64_t));
+    if (FAILED(dev_->CreateQueryHeap(&qh, IID_PPV_ARGS(&gpu_times_))) ||
+        FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                             IID_PPV_ARGS(&gpu_times_read_)))) {
+        gpu_times_.Reset();
+        gpu_times_read_.Reset();
+        return;
+    }
+    gpu_tick_ms_ = 1000.0 / double(freq);
+}
+
+// at a frame's first command (the slot's fence has passed, so its last frame's times are there to read): the frame's
+// GPU time, first to last timestamp, and each section's, a mark to the next
+void D3D12Backend::BeginGpuTime() {
+    if (!gpu_times_) return;
+    uint32_t slot = uint32_t(frame_ % kFrames);
+    if (gpu_timed_[slot]) {
+        gpu_timed_[slot] = false;
+        uint32_t n = gpu_marks_[slot];
+        D3D12_RANGE range{slot * kGpuMarks * sizeof(uint64_t), (slot * kGpuMarks + n) * sizeof(uint64_t)};
+        void* p = nullptr;
+        if (n >= 2 && SUCCEEDED(gpu_times_read_->Map(0, &range, &p)) && p) {
+            const uint64_t* t = static_cast<const uint64_t*>(p) + slot * kGpuMarks;
+            if (t[n - 1] > t[0]) {
+                g_perf.gpu += double(t[n - 1] - t[0]) * gpu_tick_ms_;
+                g_perf.gpu_frames++;
+                for (uint32_t i = 1; i < n; i++)
+                    if (t[i] >= t[i - 1])
+                        g_perf.AddSection(gpu_mark_names_[slot][i - 1], double(t[i] - t[i - 1]) * gpu_tick_ms_);
+            }
+            D3D12_RANGE none{0, 0};
+            gpu_times_read_->Unmap(0, &none);
+        }
+    }
+    gpu_marks_[slot] = 0;
+    gpu_timing_ = true;
+    GpuMark("game's 3D scene and the rest");
+}
+
+// a timestamp at this point of the frame, the start of the section name
+void D3D12Backend::GpuMark(const char* name) {
+    if (!gpu_times_ || !gpu_timing_) return;
+    uint32_t slot = uint32_t(frame_ % kFrames);
+    uint32_t& n = gpu_marks_[slot];
+    if (n >= kGpuMarks - 1) return;  // the last kept for the frame's end
+    cl_->EndQuery(gpu_times_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kGpuMarks + n);
+    gpu_mark_names_[slot][n++] = name;
+}
+
+// at its last, before it is submitted
+void D3D12Backend::EndGpuTime() {
+    if (!gpu_times_ || !gpu_timing_) return;
+    uint32_t slot = uint32_t(frame_ % kFrames);
+    uint32_t& n = gpu_marks_[slot];
+    cl_->EndQuery(gpu_times_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kGpuMarks + n);
+    gpu_mark_names_[slot][n++] = "end";
+    gpu_timing_ = false;
+    cl_->ResolveQueryData(gpu_times_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kGpuMarks, n, gpu_times_read_.Get(),
+                          slot * kGpuMarks * sizeof(uint64_t));
+    gpu_timed_[slot] = true;
+}
+
+// the most video memory in use this second, and Windows' budget for the game (over it, Windows moves the game's
+// memory out to system memory: hitches)
+void D3D12Backend::SampleVideoMemory() {
+    if (!adapter3_ || (presents_ % 8 && g_perf.vram_budget)) return;
+    DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+    if (FAILED(adapter3_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m))) return;
+    g_perf.vram = std::max<uint64_t>(g_perf.vram, m.CurrentUsage);
+    g_perf.vram_budget = m.Budget;
 }
 
 void D3D12Backend::CountFps() {
@@ -3483,6 +4247,23 @@ void LogPerf() {
              g_perf_wait_kind_ns[3].exchange(0) / n / 1e6, g_perf_wait_kind_ns[4].exchange(0) / n / 1e6,
              g_perf_wait_kind_ns[5].exchange(0) / n / 1e6, g_perf_sync_block.exchange(0) / n,
              g_perf_sync_late.exchange(0) / n);
+        // where a frame's time goes besides the render thread's own work: the GPU, the render thread idle (the title
+        // was the slower), the video memory
+        LOGI("perf: GPU %.2f ms a frame (%llu frames timed) | render thread idle %.2f ms a frame | video memory "
+             "%.0f MB used, %.0f MB budget",
+             p.gpu_frames ? p.gpu / double(p.gpu_frames) : 0.0, (unsigned long long)p.gpu_frames,
+             g_perf_idle_ns.exchange(0) / n / 1e6, p.vram / 1048576.0, p.vram_budget / 1048576.0);
+        // each section's GPU time a frame (GpuMark): the game's scene, then the extension's passes
+        if (p.gpu_frames && p.section_count) {
+            std::string line;
+            char part[96];
+            for (uint32_t i = 0; i < p.section_count; i++) {
+                std::snprintf(part, sizeof part, "%s%s %.2f", i ? ", " : "", p.sections[i].name,
+                              p.sections[i].ms / double(p.gpu_frames));
+                line += part;
+            }
+            LOGI("perf: GPU ms a frame: %s", line.c_str());
+        }
         LOGI("perf: per frame %.0f draws (%.0f raw) %.0fk verts %.1f MB upload %.1f overflow | %.0f checks %.2f MB "
              "hashed | %.1f tex uploads %.2f MB, %.1f new tex, %.1f new targets, %.1f target uploads, %.1f shrinks, "
              "%.1f read-backs %.1f late | %llu shaders %llu psos this second",
@@ -3503,30 +4284,49 @@ void D3D12Backend::Present(const Surface& front) {
     } else if (g_capture.exchange(false) && CaptureOn()) {
         StartCapture();
     }
+    ReportDrawOutcomes();  // its clock read once a frame, not each draw
+    if (ext_ && ext_->SwapChainStale()) RemakeSwap();
     ResizeSwap();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
+    if (ext_) ext_->Present(*this, t);
     if (t) Resolve(*t);
     if (ramp_dirty_) UploadGammaRamp();
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
     uint32_t bi = swap_->GetCurrentBackBufferIndex();
     DrawFrame(t, bi);
+    if (ext_) {
+        // frame generation's inputs: the frame without its HUD at the back buffer's size, and where the frame lies
+        uint32_t rect[4] = {0, 0, bb_w_, bb_h_};
+        ID3D12Resource* hudless = DrawHudLess(rect);
+        ext_->Swap(*this, bb_[bi].Get(), hudless, rect);
+    }
+    EndGpuTime();
     Submit(false);
     present_fence_[presents_ % (kFrames + 1)].store(fence_value_);
     DeliverReports();
     bool vsync = app::Get().vsync;
     auto perf_swap = PerfClock::now();
+    if (ext_) ext_->Presenting(false);
     swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    if (ext_) ext_->Presenting(true);
     g_perf.swap += PerfMs(perf_swap);
 
     presents_++;
     presents_seen_.store(presents_);
+    // this frame's motion constants are the last frame's of the next
+    std::swap(motion_now_, motion_last_);
+    MotionVaries(motion_last_);
+    MotionReset(motion_now_);
     frame_++;
     ReleaseOldTextures();
     ResetFrame();
     CountFps();
-    if (diag::Perf()) LogPerf();
+    if (diag::Perf()) {
+        SampleVideoMemory();
+        LogPerf();
+    }
     ApplySettings();
 }
 
@@ -3539,15 +4339,29 @@ void D3D12Backend::WaitGpuFrame(uint64_t n) {
 void D3D12Backend::ApplySettings() {
     if (texturedumper::Update()) ReleasePackTextures();
     float want = app::RenderScale(guest_h_), want_x = WantScaleX(want);
-    bool remake = ext_ && ext_->Settings();
-    if (std::fabs(want - scale_) > 1e-4f || std::fabs(want_x - scale_x_) > 1e-4f || remake) {
+    bool ext_remake = ext_ && ext_->Settings();
+    // a new SHADOWS remakes the targets as a new render scale does: the shadow maps at their new size
+    bool all = app::Get().shadow_quality != shadow_q_ || std::fabs(want - scale_) > 1e-4f ||
+               std::fabs(want_x - scale_x_) > 1e-4f;
+    if (all || ext_remake) {
         Flush();
-        for (auto& [key, tg] : targets_) (tg.depth ? free_dsv_ : free_rtv_).push_back(tg.view);
-        targets_.clear();
+        // the extension's own remake keeps every target it leaves alone, with what was drawn in it: a level's
+        // targets drawn once as it loads (Links 2004: the course's shadow map, which its trees and ground read every
+        // frame) would otherwise be lost until the next one
+        for (auto it = targets_.begin(); it != targets_.end();) {
+            if (!all && !ext_->Remakes(it->first, it->second)) {
+                ++it;
+                continue;
+            }
+            (it->second.depth ? free_dsv_ : free_rtv_).push_back(it->second.view);
+            it = targets_.erase(it);
+        }
         scale_ = want;
         scale_x_ = want_x;
+        shadow_q_ = app::Get().shadow_quality;
         if (ext_) ext_->Reset(*this);
         bound_rt_ = bound_ds_ = nullptr;
+        bound_motion_ = 0;
     }
 }
 
@@ -3881,6 +4695,10 @@ void D3D12Backend::Capture(Target& t, const char* tag, float mul) {
     if (!cap_) return;
     char name[32];
     snprintf(name, sizeof(name), "%04u_%s_%08X", cap_i_, tag, t.data);
+    if (t.depth) {
+        CapSave(t, name);  // its depth, read as colour
+        return;
+    }
     CapSave({.res = t.res.Get(), .state = &t.state, .fmt = t.fmt, .w = t.gw, .h = t.gh, .mul = mul}, name);
 }
 

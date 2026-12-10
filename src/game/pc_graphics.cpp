@@ -18,9 +18,9 @@
 //
 // The screen: the Xbox Live player feedback menu (XLiveFeedbackMenu, menu 0x13, in the Base package so it also works
 // from the pause menu), which this port can never reach since Xbox Live is gone. It is a list of eight buttons; each
-// becomes a setting whose button reads "NAME: VALUE". There are twelve settings: the list scrolls when it has more items
+// becomes a setting whose button reads "NAME: VALUE". There are sixteen settings: the list scrolls when it has more items
 // than buttons (0x5C200 keeps the first one shown, +0x20, within the buttons, +0x40, of the selection, +0x24).
-// - Its scene becomes this file's Lua (twelve items, Left and Right), its title and the two section headings of its
+// - Its scene becomes this file's Lua (sixteen items, Left and Right), its title and the two section headings of its
 //   layout point at this file's strings, and its init (0xA8270) keeps the LIVE and XSN logos hidden (0xA84B7). The
 //   layout left room for the second heading between its second and third buttons: they are spaced evenly instead.
 // - The menus' font has no '%' (it draws a '/'), so no setting's text uses one.
@@ -40,7 +40,7 @@
 // - SKIP INTRO leaves the boot's legal screens, logo movies and intro out (game/course.cpp).
 // - A on PC GRAPHICS pushes it by name (0x7C310 on the menu manager 0x453010), as the Options menu opens its pages.
 // - Left, Right and A change the selected setting; its button text is a string table entry rewritten each time
-//   (PCGfx1 to PCGfx12). The list built its items once, each keeping its text (item +0x0C, from the string table by
+//   (PCGfx1 to PCGfx18). The list built its items once, each keeping its text (item +0x0C, from the string table by
 //   0x43BA0's way): the selected item gets its text again, then the list shows its items again (0x5C200).
 //   The entries are made with room for kRowChars characters when the table loads, and rewritten in place: the menus'
 //   heap (0x6C2050, about 1 MB) has no room for a second copy of the 150 KB table, and an allocation it cannot give
@@ -48,10 +48,13 @@
 // - B goes back as the menu always did. Every change is saved to the settings file at once.
 //
 // EXPERIMENTAL: a third item in the Graphics Options menu, under PC GRAPHICS, wired into the layout's third slot as
-// the second is, and the screen it opens, for features still being tried out. The screen is the Xbox Live status menu
+// the second is, and the screen it opens, for features still being tried out. It is there only when the
+// experimental features were on as the game started (g_experimental, asked at the first start, setup.cpp; the quick
+// menu turns them on or off, the item following from the next start). The screen is the Xbox Live status menu
 // (XLiveStatusMenu, menu 0x11, also in the Base package), a list of two buttons beside two status grids:
-// - Its scene becomes this file's (two items, A, Left and Right), its title points at this file's string, and its in-round
+// - Its scene becomes this file's (its rows, A, Left and Right), its title points at this file's string, and its in-round
 //   background becomes the widescreen bars as PC GRAPHICS's does (its BackgroundColorShape1 holds both bars).
+// - Its list gets a button slot for each row, from where PC GRAPHICS's start, so all of them show without scrolling.
 // - Its init (0xAB730) asked Xbox Live for the player's state; it is replaced with the parts a menu needs: the base init
 //   (0x8C070), the in-round background, the player's controller (+0x30, which its B method checks) and the button list
 //   (+0x28). The two status grids (Online, VoiceMask) and the LIVE logos stay hidden. Its Left and Right (0xAB590,
@@ -59,9 +62,9 @@
 // - SMOOTH ANIMATION: the animation clips are keyed 30 times a second, and a clip is applied (AnimClip's 0x1622F0)
 //   either blended between the two keyframes around its time or, for most animations (the golfers' reactions, the
 //   crowd), as the earlier keyframe alone, which looks 30 FPS at any frame rate. On, every clip is applied blended.
-// - UPSCALED UI turns the upscaled menu textures (textures\generated\ui, the runtime's generated texture pack) on and
-//   off. BUILD UPSCALED UI asks first, then closes the game and starts this exe as the upscaler (ui_upscale.cpp), which
-//   starts the game again when it is done.
+// - UPSCALED UI (PC GRAPHICS since 2026-12-10) turns the upscaled menu textures (textures\generated\ui, the
+//   runtime's generated texture pack) on and off. BUILD UPSCALED UI asks first, then closes the game and starts this
+//   exe as the upscaler (ui_upscale.cpp), which starts the game again when it is done.
 //
 // DIRECT CONNECT: a third item in the MULTIPLAYER menu (XOnlineMenu, its list at +0x28), under Xbox Live and System
 // Link. Its scene gets the item; its A method (0x974F0) does nothing past the second, and the glue opens the address
@@ -106,6 +109,7 @@
 #include "common/pc_controls.h"
 #include "common/quick_menu.h"
 #include "common/ui_upscale.h"
+#include "common/upscaler.h"
 #include "core/log.h"
 #include "imgui.h"
 #include "kernel/kernel.h"
@@ -184,10 +188,39 @@ const char kGraphicsScene[] = R"lua(Scenes.XGraphicsOptionsMenu = {
 	DefaultAction = "$SetupMenu",
 }
 )lua";
+// ...and with the experimental features off: PC GRAPHICS alone added
+const char kGraphicsSceneNoExperimental[] = R"lua(Scenes.XGraphicsOptionsMenu = {
+	Controls = {
+		{
+			DefaultInput = "ListProcessInput",
+			Down = "ListSelNext()",
+			Up = "ListSelPrevious()",
+			Items = {
+				AButton = "OnHitAButton()",
+				BButton = "OnHitBButton()",
+				Back = "OnHitBButton()",
+				Start = "OnHitAButton()",
+				Enabled = { true, true },
+				HelpIDs = { "HelpGraphicsOptions", "HelpPCGraphics" },
+				Left = "OnHitLeft()",
+				Right = "OnHitRight()",
+				TextIDs = { "GraphicsOptionsButton1", "PCGraphicsButton" },
+			},
+		},
+	},
+	DefaultAction = "$SetupMenu",
+}
+)lua";
+// the Graphics Options menu has EXPERIMENTAL: the experimental features were on when its scene loaded, at the boot
+bool MenuHasExperimental() {
+    static const bool has = links::g_experimental;
+    return has;
+}
+int GraphicsSlots() { return MenuHasExperimental() ? 3 : 2; }
 
 // The EXPERIMENTAL screen's scene, in place of XLiveStatusMenu's (decompiled: B, Back, Left and Right on the control,
-// two items) with this screen's items and A. Its layout had two buttons (Item1, Item2, and ItemLast, the one a list
-// scrolls into view); ExperimentalLayoutPatch and AddListSlot give it a third, so all three items show.
+// two items) with this screen's nine items and A. Its layout had two buttons (Item1, Item2, and ItemLast, the one a
+// list scrolls into view); ExperimentalLayoutPatch and AddListSlots give it one for each item, so all of them show.
 const char kExperimentalScene[] = R"lua(Scenes.XLiveStatusMenu = {
 	Controls = {
 		{
@@ -201,9 +234,10 @@ const char kExperimentalScene[] = R"lua(Scenes.XLiveStatusMenu = {
 			Items = {
 				AButton = "OnHitAButton()",
 				Start = "OnHitAButton()",
-				Enabled = { true, true },
-				HelpIDs = { "HelpPCExp1", "HelpPCExp2" },
-				TextIDs = { "PCExp1", "PCExp2" },
+				Enabled = { true, true, true, true, true, true, true, true, true },
+				HelpIDs = { "HelpPCExp1", "HelpPCExp2", "HelpPCExp3", "HelpPCExp4", "HelpPCExp5", "HelpPCExp6",
+					"HelpPCExp7", "HelpPCExp8", "HelpPCExp9" },
+				TextIDs = { "PCExp1", "PCExp2", "PCExp3", "PCExp4", "PCExp5", "PCExp6", "PCExp7", "PCExp8", "PCExp9" },
 			},
 		},
 	},
@@ -412,9 +446,10 @@ do
 end
 )lua";
 }
-std::string GraphicsLayoutPatch() { return SlotPatch(2) + SlotPatch(3); }
+std::string GraphicsLayoutPatch() { return MenuHasExperimental() ? SlotPatch(2) + SlotPatch(3) : SlotPatch(2); }
 
-// The PC GRAPHICS screen's scene, in place of XLiveFeedbackMenu's: fifteen settings, Left and Right change them
+// The PC GRAPHICS screen's scene, in place of XLiveFeedbackMenu's: eighteen settings, Left and Right change them (A
+// builds the upscaled UI on BUILD UPSCALED UI)
 const char kPcScene[] = R"lua(Scenes.XLiveFeedbackMenu = {
 	Controls = {
 		{
@@ -427,10 +462,14 @@ const char kPcScene[] = R"lua(Scenes.XLiveFeedbackMenu = {
 				Back = "OnHitBButton()",
 				Left = "OnHitLeft()",
 				Right = "OnHitRight()",
-				Enabled = { true, true, true, true, true, true, true, true, true, true, true, true, true, true, true },
-				HelpIDs = "HelpPCGfx",
+				Enabled = { true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+				            true, true },
+				HelpIDs = { "HelpPCGfx", "HelpPCGfx", "HelpPCGfx", "HelpPCGfx", "HelpPCGfx", "HelpPCGfx", "HelpPCGfx",
+				            "HelpPCGfx", "HelpPCGfx", "HelpPCGfx", "HelpPCGfxUi", "HelpPCGfxBuild", "HelpPCGfx",
+				            "HelpPCGfx", "HelpPCGfx", "HelpPCGfx", "HelpPCGfx", "HelpPCGfx" },
 				TextIDs = { "PCGfx1", "PCGfx2", "PCGfx3", "PCGfx4", "PCGfx5", "PCGfx6", "PCGfx7", "PCGfx8", "PCGfx9",
-				            "PCGfx10", "PCGfx11", "PCGfx12", "PCGfx13", "PCGfx14", "PCGfx15" },
+				            "PCGfx10", "PCGfx11", "PCGfx12", "PCGfx13", "PCGfx14", "PCGfx15", "PCGfx16", "PCGfx17",
+				            "PCGfx18" },
 			},
 		},
 	},
@@ -617,17 +656,20 @@ bool WireArrows(std::vector<uint8_t>& code, uint16_t first_id) {
     });
 }
 
-// The EXPERIMENTAL screen's third button. Its list ("ButtonList") shows the slots under its "items" node but the last,
-// ItemLast, which is where an item scrolls in from: Item1 at y 10.8, Item2 at -24.2, ItemLast at -60.0. Run after the
-// sceneData: a new slot, Item3, with its button template, takes ItemLast's place and ItemLast moves a row down. Then
-// the in-round background (kBackgroundPatch). No function calls (see SlotPatch).
-constexpr float kExpSlotX = -91.4826f, kExpSlot3Y = -60.0375f, kExpSlotLastY = -95.5f;
-const char kExpSlot[] = "Item3";
-const char kExpSlotTemplate[] = "MainButton_TMP3:Menu";
-const char kExpSlotText[] = "MainButton_TMP3:MainMenuTMP_TextTop";
+// The EXPERIMENTAL screen's buttons, one for each of its rows so none has to scroll. Its list ("ButtonList", at y 26)
+// shows the slots under its "items" node but the last, ItemLast, which is where an item scrolls in from: the file has
+// two, Item1 at y 10.8 and Item2 at -24.2, 35 apart, with ItemLast at -60.0 and the status grids to their right. Run
+// after the sceneData: Item1 and Item2 move up to where PC GRAPHICS starts its buttons, new slots Item3 on, each with
+// its button template, follow them 30 apart (XLiveFeedbackMenu's own buttons are about 31 apart; eight rows at 30 end
+// where PC GRAPHICS's seven at 35 do), and ItemLast goes a row below the last. Then the in-round background
+// (kBackgroundPatch). No function calls (see SlotPatch).
+constexpr float kExpSlotX = -91.4826f, kExpSlotTop = 56.0f, kExpSlotStep = 30.0f;
+constexpr int kExpSlots = 8;  // EXPERIMENTAL's rows (kExperimentalRows, checked where they are defined)
+std::string ExpSlot(int slot) { return "Item" + std::to_string(slot); }
+float ExpSlotY(int slot) { return kExpSlotTop - kExpSlotStep * float(slot - 1); }
 
 std::string ExperimentalLayoutPatch() {
-    return std::string(R"lua(
+    std::string lua = R"lua(
 do
 	local graph = SceneData and SceneData.Graph
 	local menu = graph and graph.Children and graph.Children[2]
@@ -639,11 +681,18 @@ do
 		end
 	end
 	local items = list and list.Children and list.Children[1]
+	local first = items and items.Children and items.Children[1]
+	local second = items and items.Children and items.Children[2]
 	local last = items and items.Children and items.Children[3]
-	if last and last.Name == "ItemLast" and not items.Children[4] then
-		last.LPM = )lua") + LuaBytes({kExpSlotX, kExpSlotLastY, 0}) + R"lua(
-		items.Children[4] = last
-		items.Children[3] = {
+	if first and second and last and first.Name == "Item1" and second.Name == "Item2" and last.Name == "ItemLast" and
+		not items.Children[4] then
+		first.LPM = )lua" + LuaBytes({kExpSlotX, ExpSlotY(1), 0}) + R"lua(
+		second.LPM = )lua" + LuaBytes({kExpSlotX, ExpSlotY(2), 0}) + R"lua(
+		last.LPM = )lua" + LuaBytes({kExpSlotX, ExpSlotY(kExpSlots + 1), 0}) + R"lua(
+		items.Children[)lua" + std::to_string(kExpSlots + 1) + R"lua(] = last
+)lua";
+    for (int slot = 3; slot <= kExpSlots; slot++)
+        lua += "\t\titems.Children[" + std::to_string(slot) + R"lua(] = {
 			Children = {
 				{
 					ChangedAttributes = {},
@@ -653,7 +702,7 @@ do
 					HasShear = false,
 					HasTranslation = false,
 					IsAnimated = false,
-					Name = "MainButton_TMP3:Menu",
+					Name = ")lua" + SlotTemplate(slot) + R"lua(",
 					TemplateName = "MainButton_TMP",
 					Type = "Template",
 				},
@@ -664,33 +713,39 @@ do
 			HasShear = false,
 			HasTranslation = false,
 			IsAnimated = false,
-			LPM = )lua" + LuaBytes({kExpSlotX, kExpSlot3Y, 0}) + R"lua(,
-			Name = "Item3",
+			LPM = )lua" + LuaBytes({kExpSlotX, ExpSlotY(slot), 0}) + R"lua(,
+			Name = ")lua" + ExpSlot(slot) + R"lua(",
 			Type = "Node",
 			Visible = true,
 		}
-		local types = SceneData.NodeTypes and SceneData.NodeTypes[0]
-		if types and types.Template then types.Template = types.Template + 1 end
-		if types and types.Node then types.Node = types.Node + 1 end
+)lua";
+    lua += R"lua(		local types = SceneData.NodeTypes and SceneData.NodeTypes[0]
+		if types and types.Template then types.Template = types.Template + )lua" + std::to_string(kExpSlots - 2) + R"lua( end
+		if types and types.Node then types.Node = types.Node + )lua" + std::to_string(kExpSlots - 2) + R"lua( end
 	end
 end
-)lua" + kBackgroundPatch;
+)lua";
+    return lua + kBackgroundPatch;
 }
 
-// ...its three nodes in the layout's NodeHierarchy (ids the old count + 1 to + 3) and its control in ControlData: a
-// fourth child of ButtonList (class 1), with the two children the other slots' controls have
-bool AddListSlot(std::vector<uint8_t>& code) {
+// ...the new slots' nodes in the layout's NodeHierarchy (three each: the slot, its template and the template's text,
+// ids from the old count + 1) and their controls in ControlData: more children of ButtonList (class 1), each with the
+// two children the other slots' controls have
+bool AddListSlots(std::vector<uint8_t>& code) {
     uint16_t first_id = 0;
     bool nodes = EditStringConstant(code, [&](const std::string& s, std::string& out) {
         if (s.size() < 4 || s.find(Named("MainButton_TMP2:Menu")) == std::string::npos ||
-            s.find(Named("ItemLast")) == std::string::npos || s.find(Named(kExpSlot)) != std::string::npos)
+            s.find(Named("ItemLast")) == std::string::npos || s.find(Named(ExpSlot(3))) != std::string::npos)
             return false;
         uint16_t count = Get16(s, 0);
         if (Get16(s, 2) != count) return false;
         out = s;
-        for (const char* name : {kExpSlot, kExpSlotTemplate, kExpSlotText}) out += Named(name) + std::string(2, '\0');
-        Put16(out, 0, uint16_t(count + 3));
-        Put16(out, 2, uint16_t(count + 3));
+        for (int slot = 3; slot <= kExpSlots; slot++)
+            for (const std::string& name : {ExpSlot(slot), SlotTemplate(slot), SlotText(slot)})
+                out += Named(name) + std::string(2, '\0');
+        uint16_t added = uint16_t(3 * (kExpSlots - 2));
+        Put16(out, 0, uint16_t(count + added));
+        Put16(out, 2, uint16_t(count + added));
         first_id = uint16_t(count + 1);
         return true;
     });
@@ -698,17 +753,20 @@ bool AddListSlot(std::vector<uint8_t>& code) {
         std::string key = Named("ButtonList") + std::string("\x01\x00", 2);
         size_t at = s.find(key);
         if (s.size() < 4 || at == std::string::npos || s.find(Named("VoiceMask")) == std::string::npos ||
-            s.find(Named(kExpSlot)) != std::string::npos)
+            s.find(Named(ExpSlot(3))) != std::string::npos)
             return false;
         size_t kids = at + key.size() + 2;
         if (kids + 2 > s.size()) return false;
         out = s;
-        Put16(out, kids, uint16_t(Get16(s, kids) + 1));
-        std::string slot = Named(kExpSlot) + "\xFF\xFF" + Le16(first_id) + Le16(2) + Named("MainButton_TMP") +
-                           "\xFF\xFF" + Le16(uint16_t(first_id + 1)) + Le16(0) + Named("text") + "\xFF\xFF" +
-                           Le16(uint16_t(first_id + 2)) + Le16(0);
-        out.insert(kids + 2, slot);
-        Put16(out, 0, uint16_t(Get16(s, 0) + 3));
+        Put16(out, kids, uint16_t(Get16(s, kids) + (kExpSlots - 2)));
+        std::string slots;
+        for (int slot = 3; slot <= kExpSlots; slot++) {
+            uint16_t id = uint16_t(first_id + 3 * (slot - 3));
+            slots += Named(ExpSlot(slot)) + "\xFF\xFF" + Le16(id) + Le16(2) + Named("MainButton_TMP") + "\xFF\xFF" +
+                     Le16(uint16_t(id + 1)) + Le16(0) + Named("text") + "\xFF\xFF" + Le16(uint16_t(id + 2)) + Le16(0);
+        }
+        out.insert(kids + 2, slots);
+        Put16(out, 0, uint16_t(Get16(s, 0) + 3 * (kExpSlots - 2)));
         return true;
     });
 }
@@ -765,7 +823,11 @@ const std::vector<uint32_t> kAniso = {0, 2, 4, 8, 16};
 const std::vector<uint32_t> kOverscan = {0, 5, 10, 15, 20, 25, 30, 40, 50};
 const std::vector<uint32_t> kLodPercents = {100, 150, 200, 300, 400};
 const std::vector<uint32_t> kFovPercents = {100, 110, 120, 130, 140, 150};
-const std::vector<uint32_t> kGrassPercents = {100, 150, 200, 300};  // GrowGrassIndices makes room for the last
+const std::vector<uint32_t> kGrassPercents = {100, 150, 200, 300, 500};  // GrowGrassIndices makes room for the last
+// the distances' steps by name, as a PC game's quality levels: LOW is the game's own; the settings file keeps the
+// percentages
+const char* const kLodLevels[] = {"LOW", "MEDIUM", "HIGH", "VERY HIGH", "ULTRA"};
+const char* const kGrassLevels[] = {"LOW", "MEDIUM", "HIGH", "ULTRA", "EXTREME"};
 
 // a percentage as a multiple: 150 is "1.5X", 75 "0.75X", 200 "2X"
 std::string Times(uint32_t percent) {
@@ -774,6 +836,12 @@ std::string Times(uint32_t percent) {
     else if (percent % 10 == 0) std::snprintf(b, sizeof b, "%u.%uX", percent / 100, percent % 100 / 10);
     else std::snprintf(b, sizeof b, "%u.%02uX", percent / 100, percent % 100);
     return std::string(b);
+}
+
+// a step's name, or the multiple when the settings file holds a value between the steps
+std::string Level(const std::vector<uint32_t>& list, const char* const* names, uint32_t percent) {
+    auto it = std::find(list.begin(), list.end(), percent);
+    return it == list.end() ? Times(percent) : std::string(names[it - list.begin()]);
 }
 
 // A setting: "LABEL: VALUE" on its button (just the label when the value is empty). Left, Right and A step it, or,
@@ -792,6 +860,8 @@ int MonitorIndex(const std::vector<app::Monitor>& list) {
         if (list[i].handle == now) return int(i);
     return -1;
 }
+
+bool AskYesNo(X86Context& ctx, const char* title, const char* body);
 
 const Row kRows[] = {
     // numbered left to right as Windows places them; a new monitor starts at its desktop resolution
@@ -892,31 +962,6 @@ const Row kRows[] = {
          return a ? std::to_string(a) + "X" : std::string("STANDARD");
      },
      [](int dir) { app::Get().aniso = Step(kAniso, app::Get().aniso, dir); }},
-    // how far away objects keep their detail and stay drawn (ScaleLodDistance)
-    {"LOD DISTANCE",
-     [] { return links::g_lod_percent == 100 ? std::string("ORIGINAL") : Times(links::g_lod_percent); },
-     [](int dir) { links::g_lod_percent = Step(kLodPercents, links::g_lod_percent, dir); }},
-    // how far ahead the 3D grass reaches (ScaleGrassSphere)
-    {"GRASS DISTANCE",
-     [] { return links::g_grass_percent == 100 ? std::string("ORIGINAL") : Times(links::g_grass_percent); },
-     [](int dir) { links::g_grass_percent = Step(kGrassPercents, links::g_grass_percent, dir); }},
-    // how much more the 3D cameras see than the game's own (CameraFieldOfView), from the next camera made
-    {"FIELD OF VIEW",
-     [] { return links::g_fov_percent == 100 ? std::string("ORIGINAL") : Times(links::g_fov_percent); },
-     [](int dir) { links::g_fov_percent = Step(kFovPercents, links::g_fov_percent, dir); }},
-    // every animation blended between its 30 per second keyframes, as the swing always was (sub_001622F0)
-    {"SMOOTH ANIMATION", [] { return std::string(links::g_smooth_animation ? "ON" : "OFF"); },
-     [](int) { links::g_smooth_animation = !links::g_smooth_animation; }},
-    // the legal screens, logo movies and intro left out from the next start (SkipLegalScreens and the rest)
-    {"SKIP INTRO", [] { return std::string(links::g_skip_intro ? "ON" : "OFF"); },
-     [](int) { links::g_skip_intro = !links::g_skip_intro; }},
-};
-constexpr uint32_t kRowCount = sizeof(kRows) / sizeof(kRows[0]);
-
-bool AskYesNo(X86Context& ctx, const char* title, const char* body);
-
-// EXPERIMENTAL's settings
-const Row kExperimentalRows[] = {
     // the upscaled menus, HUD and fonts on or off: the runtime's generated texture pack (gpu/texturedumper.cpp),
     // which notices the change at once
     {"UPSCALED UI",
@@ -934,8 +979,133 @@ const Row kExperimentalRows[] = {
          app::Save();
          if (!links::StartUiUpscale()) LOGE("menu: the UI upscaler did not start");
      }},
+    // the shadow maps' resolution, in the renderer (gpu/d3d12.cpp kShadowScale): LOW at the render scale as every
+    // target, then 4, 6 and 8 times the console's
+    {"SHADOWS",
+     [] {
+         const char* m[] = {"LOW", "MEDIUM", "HIGH", "ULTRA"};
+         return std::string(m[app::Get().shadow_quality % 4]);
+     },
+     [](int dir) {
+         uint32_t& q = app::Get().shadow_quality;
+         q = (q % 4 + (dir < 0 ? 3 : 1)) % 4;
+     }},
+    // how far away objects keep their detail and stay drawn (ScaleLodDistance)
+    {"LOD DISTANCE",
+     [] { return Level(kLodPercents, kLodLevels, links::g_lod_percent); },
+     [](int dir) { links::g_lod_percent = Step(kLodPercents, links::g_lod_percent, dir); }},
+    // how far ahead the 3D grass reaches (ScaleGrassSphere)
+    {"GRASS DISTANCE",
+     [] { return Level(kGrassPercents, kGrassLevels, links::g_grass_percent); },
+     [](int dir) { links::g_grass_percent = Step(kGrassPercents, links::g_grass_percent, dir); }},
+    // how much more the 3D cameras see than the game's own (CameraFieldOfView), from the next camera made
+    {"FIELD OF VIEW",
+     [] { return links::g_fov_percent == 100 ? std::string("ORIGINAL") : Times(links::g_fov_percent); },
+     [](int dir) { links::g_fov_percent = Step(kFovPercents, links::g_fov_percent, dir); }},
+    // every animation blended between its 30 per second keyframes, as the swing always was (sub_001622F0)
+    {"SMOOTH ANIMATION", [] { return std::string(links::g_smooth_animation ? "ON" : "OFF"); },
+     [](int) { links::g_smooth_animation = !links::g_smooth_animation; }},
+    // the legal screens, logo movies and intro left out from the next start (SkipLegalScreens and the rest)
+    {"SKIP INTRO", [] { return std::string(links::g_skip_intro ? "ON" : "OFF"); },
+     [](int) { links::g_skip_intro = !links::g_skip_intro; }},
+};
+constexpr uint32_t kRowCount = sizeof(kRows) / sizeof(kRows[0]);
+
+// EXPERIMENTAL's settings
+const Row kExperimentalRows[] = {
+    // the 3D scene drawn smaller and brought up to the render scale by AMD FSR or NVIDIA DLSS (common/upscaler.cpp),
+    // the HUD and menus over it at the render scale; each is downloaded the first time it is picked. Off, FSR or
+    // DLSS here, how much smaller in UPSCALER QUALITY, as most games have it.
+    {"UPSCALER",
+     [] {
+         std::string state = links::UpscalerState();
+         return state.empty() ? std::string(links::UpscalerTechName()) : state;
+     },
+     [](int dir) { links::StepUpscalerTech(dir); }},
+    // native (FSR NATIVE AA, DLAA), quality, balanced, performance or ultra performance; kept while the upscaler is off
+    {"UPSCALER QUALITY", [] { return std::string(links::UpscalerQualityName()); },
+     [](int dir) { links::StepUpscalerQuality(dir); }},
+    // NVIDIA DLSS 5 over the upscaled scene, mixed in at the strength picked (common/upscaler.cpp); its files are put
+    // in tools\dlss by hand, and it needs an UPSCALER mode on
+    {"NEURAL RENDERING",
+     [] {
+         std::string state = links::NeuralState();
+         return state.empty() ? std::string(links::NeuralName(links::g_neural)) : state;
+     },
+     [](int dir) {
+         uint32_t n = links::NeuralModes();
+         links::g_neural = (links::g_neural % n + (dir < 0 ? n - 1 : 1)) % n;
+     }},
+    // DLSS 5 run up to three times over, each pass on the one before's picture; each costs as much as the first
+    {"NEURAL PASSES",
+     [] {
+         uint32_t n = 1 + links::g_neural_passes % links::NeuralPassModes();
+         return std::to_string(n);
+     },
+     [](int dir) {
+         uint32_t n = links::NeuralPassModes();
+         links::g_neural_passes = (links::g_neural_passes % n + (dir < 0 ? n - 1 : 1)) % n;
+     }},
+    // screen space ambient occlusion over the smaller scene before it is upscaled (common/upscaler.cpp); SHOW draws the
+    // occlusion alone. Needs an UPSCALER mode on; RAY TRACED AO, when on, takes its place
+    {"AMBIENT OCCLUSION",
+     [] {
+         std::string state = links::AmbientOcclusionState(links::g_ambient_occlusion % links::AmbientOcclusionModes());
+         return state.empty() ? std::string(links::AmbientOcclusionName(links::g_ambient_occlusion)) : state;
+     },
+     [](int dir) {
+         if (links::g_rt_occlusion % links::RtOcclusionModes()) return;  // RAY TRACED AO in its place
+         uint32_t n = links::AmbientOcclusionModes();
+         links::g_ambient_occlusion = (links::g_ambient_occlusion % n + (dir < 0 ? n - 1 : 1)) % n;
+     }},
+    // ray traced ambient occlusion (common/raytrace.cpp, DXR 1.1) at a quarter, half or full resolution across, 2 or
+    // 4 rays a pixel; SHOW draws ULTRA's occlusion alone. It takes AMBIENT OCCLUSION's place. Needs an UPSCALER mode
+    {"RAY TRACED AO",
+     [] {
+         std::string state = links::RayTracingState(links::g_rt_occlusion % links::RtOcclusionModes());
+         return state.empty() ? std::string(links::RtOcclusionName(links::g_rt_occlusion)) : state;
+     },
+     [](int dir) {
+         uint32_t n = links::RtOcclusionModes();
+         links::g_rt_occlusion = (links::g_rt_occlusion % n + (dir < 0 ? n - 1 : 1)) % n;
+     }},
+    // the sun's shadow from everything the scene drew, by its rays: LOW at a quarter resolution across, MEDIUM at
+    // half, HIGH and ULTRA (more rays, sharper) at full; SHOW draws ULTRA's shadow alone (white lit)
+    {"RAY TRACED SHADOWS",
+     [] {
+         std::string state = links::RayTracingState(links::g_rt_shadows % links::RtShadowModes());
+         return state.empty() ? std::string(links::RtShadowName(links::g_rt_shadows)) : state;
+     },
+     [](int dir) {
+         uint32_t n = links::RtShadowModes();
+         links::g_rt_shadows = (links::g_rt_shadows % n + (dir < 0 ? n - 1 : 1)) % n;
+     }},
+    // screen space reflections on the water, the same way; SHOW WATER tints what is taken for water red
+    {"REFLECTIONS",
+     [] {
+         std::string state = links::LightingState(links::g_reflections % links::ReflectionModes());
+         return state.empty() ? std::string(links::ReflectionName(links::g_reflections)) : state;
+     },
+     [](int dir) {
+         uint32_t n = links::ReflectionModes();
+         links::g_reflections = (links::g_reflections % n + (dir < 0 ? n - 1 : 1)) % n;
+     }},
+    // a frame generated between each two the game draws, from the upscaled scene: AMD FSR's or NVIDIA DLSS's (with
+    // Reflex), downloaded the first time it is picked. The one picked when the game starts runs that session; OFF
+    // stops it at once. Needs an UPSCALER mode on (common/upscaler.cpp)
+    {"FRAME GENERATION",
+     [] {
+         std::string state = links::FrameGenerationState();
+         return state.empty() ? std::string(links::FrameGenerationName(links::g_frame_generation)) : state;
+     },
+     [](int dir) {
+         uint32_t n = links::FrameGenerationModes();
+         links::g_frame_generation = (links::g_frame_generation % n + (dir < 0 ? n - 1 : 1)) % n;
+     }},
 };
 constexpr uint32_t kExperimentalRowCount = sizeof(kExperimentalRows) / sizeof(kExperimentalRows[0]);
+// more rows than slots scroll, as the console's list does (its items scroll in from ItemLast)
+static_assert(kExperimentalRowCount >= kExpSlots, "a row for each EXPERIMENTAL button slot (ExperimentalLayoutPatch)");
 
 // a screen of settings: its rows' string ids are the prefix and the row's number from 1
 struct Screen {
@@ -1086,12 +1256,21 @@ void SetPcStrings(Table& t) {
     SetString(t, "PCGfxBlank", u"", "HelpGraphicsOptions");
     // {_Left}{_Right} are 0x8D 0x8E, {_A} 0x13, {_BBack} 0x14 "BACK"
     SetString(t, "HelpPCGfx", u"\n\x8D\x8E" u"CHANGE \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCGfxUi", u"\n\x8D\x8E" u"TURN UPSCALED UI ON OR OFF \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCGfxBuild", u"\n\x13" u"UPSCALE THE UI ON THIS PC \x14" u"BACK", "HelpGraphicsOptions");
     SetString(t, "PCDirectConnect", u"DIRECT CONNECT", "OnlineButton2");
     SetString(t, "PCExperimentalButton", u"EXPERIMENTAL", "GraphicsOptionsButton1");
     SetString(t, "HelpPCExperimental", u"\n\x13" u"TRY FEATURES IN TESTING \x14" u"BACK", "HelpGraphicsOptions");
     SetString(t, "PCExpTitle", u"EXPERIMENTAL", "GraphicOptionsMenu_Title");
-    SetString(t, "HelpPCExp1", u"\n\x8D\x8E" u"TURN UPSCALED UI ON OR OFF \x14" u"BACK", "HelpGraphicsOptions");
-    SetString(t, "HelpPCExp2", u"\n\x13" u"UPSCALE THE UI ON THIS PC \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCExp1", u"\n\x8D\x8E" u"FSR OR DLSS \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCExp2", u"\n\x8D\x8E" u"SHARPER OR FASTER \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCExp3", u"\n\x8D\x8E" u"DLSS 5 STRENGTH \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCExp4", u"\n\x8D\x8E" u"TIMES DLSS 5 RUNS \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCExp5", u"\n\x8D\x8E" u"SHADE NOOKS AND CORNERS \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCExp6", u"\n\x8D\x8E" u"SHADE NOOKS BY RAYS \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCExp7", u"\n\x8D\x8E" u"SUN SHADOWS BY RAYS \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCExp8", u"\n\x8D\x8E" u"WATER REFLECTS THE SCENE \x14" u"BACK", "HelpGraphicsOptions");
+    SetString(t, "HelpPCExp9", u"\n\x8D\x8E" u"A FRAME BETWEEN EACH TWO \x14" u"BACK", "HelpGraphicsOptions");
     // the build question; each line short enough not to wrap (the box wraps at its own width)
     SetString(t, "PCBuildTitle", u"UPSCALE UI", "MessageWarning");
     SetString(t, "PCBuildBody", u"The game closes to upscale\nits menus, then restarts.", "MessageRestart");
@@ -1279,6 +1458,12 @@ void ChangeSetting(X86Context& ctx, uint32_t menu, const Screen& screen, int dir
     uint32_t list = ::kernel::R32(menu + 0x28), row = ListSelection(list);
     if (row >= screen.count) return;
     const Row& r = screen.rows[row];
+    // the experimental features turned off this session (the quick menu): their screen stays until the next start,
+    // changing nothing
+    if (&screen == &kExperimentalScreen && !links::g_experimental) {
+        LOGR("menu: %s left as it is, the experimental features are off", r.label);
+        return;
+    }
     if (r.press) {
         if (dir == 0) {
             LOGR("menu: %s pressed", r.label);
@@ -1491,14 +1676,35 @@ const std::vector<QuickPage>& QuickPages() {
                            app::Save();
                            if (!StartUiUpscale()) LOGE("quick menu: the UI upscaler did not start");
                        }};
+        // the experimental features on or off (SetExperimental): off sets their settings to OFF; the Graphics Options
+        // menu gets or loses EXPERIMENTAL from the next start. The page's other rows show only while they are on
+        QuickRow features{"EXPERIMENTAL FEATURES",
+                          [] {
+                              if (g_experimental == MenuHasExperimental())
+                                  return std::string(g_experimental ? "ON" : "OFF");
+                              return std::string(g_experimental ? "ON (MENU AFTER A RESTART)" : "OFF (MENU AFTER A RESTART)");
+                          },
+                          [](int) {
+                              SetExperimental(!g_experimental);
+                              LOGR("quick menu: the experimental features %s", g_experimental ? "on" : "off");
+                          }};
+        auto exp = [&](const char* label) {
+            QuickRow r = row(label);
+            r.shown = [] { return g_experimental; };
+            return r;
+        };
         return std::vector<QuickPage>{
             {"DISPLAY",
              {row("MONITOR"), row("DISPLAY"), row("RESOLUTION"), row("FRAME RATE"), row("V-SYNC"), row("FPS COUNTER"),
               row("OVERSCAN"), ultrawide}},
             {"GRAPHICS",
-             {row("RENDER SCALE"), row("ANTI-ALIASING"), row("TEXTURE FILTER"), row("LOD DISTANCE"),
-              row("GRASS DISTANCE"), row("FIELD OF VIEW"), row("SMOOTH ANIMATION"), row("SKIP INTRO")}},
-            {"EXPERIMENTAL", {row("UPSCALED UI"), build}},
+             {row("RENDER SCALE"), row("ANTI-ALIASING"), row("TEXTURE FILTER"), row("UPSCALED UI"), build,
+              row("SHADOWS"), row("LOD DISTANCE"), row("GRASS DISTANCE"), row("FIELD OF VIEW"),
+              row("SMOOTH ANIMATION"), row("SKIP INTRO")}},
+            {"EXPERIMENTAL",
+             {features, exp("UPSCALER"), exp("UPSCALER QUALITY"), exp("NEURAL RENDERING"), exp("NEURAL PASSES"),
+              exp("AMBIENT OCCLUSION"), exp("RAY TRACED AO"), exp("RAY TRACED SHADOWS"), exp("REFLECTIONS"),
+              exp("FRAME GENERATION")}},
         };
     }();
     return pages;
@@ -1512,7 +1718,11 @@ void DrawPcOverlay(double fps) {
     ImGui::SetNextWindowBgAlpha(0.45f);
     ImGuiWindowFlags f = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
-    if (ImGui::Begin("##fps", nullptr, f)) ImGui::Text("%.0f FPS", fps);
+    if (ImGui::Begin("##fps", nullptr, f)) {
+        // with FRAME GENERATION, a frame is shown between each two the game draws
+        if (FrameGenerationRunning()) ImGui::Text("%.0f FPS (%.0f DRAWN)", fps * 2, fps);
+        else ImGui::Text("%.0f FPS", fps);
+    }
     ImGui::End();
 }
 }  // namespace links
@@ -1522,8 +1732,12 @@ void DrawPcOverlay(double fps) {
 void PatchLuaFile(X86Context& ctx, uint8_t*) {
     std::string name = ::kernel::ReadCString(::kernel::R32(ctx.esp + 8), 260);
     if (EndsWithNoCase(name, "XGraphicsOptionsMenu.scene")) {
-        if (ReplaceLuaFile(ctx, kGraphicsScene, uint32_t(sizeof(kGraphicsScene) - 1)))
-            LOGR("menu: %s with PC GRAPHICS and EXPERIMENTAL", name.c_str());
+        bool exp = MenuHasExperimental();
+        const char* scene = exp ? kGraphicsScene : kGraphicsSceneNoExperimental;
+        uint32_t bytes = uint32_t(exp ? sizeof(kGraphicsScene) - 1 : sizeof(kGraphicsSceneNoExperimental) - 1);
+        if (ReplaceLuaFile(ctx, scene, bytes))
+            LOGR("menu: %s with PC GRAPHICS%s", name.c_str(),
+                 exp ? " and EXPERIMENTAL" : " (the experimental features are off: no EXPERIMENTAL)");
         else
             LOGE("menu: no memory for the graphics menu scene, PC GRAPHICS is left out");
         return;
@@ -1558,14 +1772,17 @@ void PatchLuaFile(X86Context& ctx, uint8_t*) {
     if (size < 22 || std::memcmp(code.data(), "\x1BLuaP", 5) != 0) return;
     if (graphics) {
         uint16_t ids[2] = {};
-        for (int slot = 2; slot <= 3; slot++)
+        for (int slot = 2; slot <= GraphicsSlots(); slot++)
             if (!AddSlotNodes(code, slot, ids[slot - 2]) || !WireSlotControl(code, slot, ids[slot - 2])) {
                 LOGE("menu: %s is not laid out as expected, button %d is not wired", name.c_str(), slot);
                 return;
             }
-        if (ReplaceLuaFile(ctx, code.data(), uint32_t(code.size())))
-            LOGR("menu: %s, second and third buttons wired as controls %u, %u and %u, %u", name.c_str(), ids[0],
-                 ids[0] + 1, ids[1], ids[1] + 1);
+        if (ReplaceLuaFile(ctx, code.data(), uint32_t(code.size()))) {
+            if (GraphicsSlots() == 3)
+                LOGR("menu: %s, second and third buttons wired as controls %u, %u and %u, %u", name.c_str(), ids[0],
+                     ids[0] + 1, ids[1], ids[1] + 1);
+            else LOGR("menu: %s, second button wired as controls %u, %u", name.c_str(), ids[0], ids[0] + 1);
+        }
         return;
     }
     auto retext = [&](const std::pair<const char*, const char*>* list, size_t count) {
@@ -1582,10 +1799,11 @@ void PatchLuaFile(X86Context& ctx, uint8_t*) {
     };
     if (status) {
         int changed = retext(kExperimentalLayoutText, std::size(kExperimentalLayoutText));
-        bool slot = AddListSlot(code);
+        bool slot = AddListSlots(code);
         if (!slot) LOGE("menu: %s is not laid out as expected, EXPERIMENTAL shows two items at a time", name.c_str());
         if ((changed || slot) && ReplaceLuaFile(ctx, code.data(), uint32_t(code.size())))
-            LOGR("menu: %s, the title is EXPERIMENTAL's, third button %s", name.c_str(), slot ? "wired" : "left out");
+            LOGR("menu: %s, the title is EXPERIMENTAL's, buttons 3 to %d %s", name.c_str(), kExpSlots,
+                 slot ? "wired" : "left out");
         return;
     }
     int changed = retext(kPcLayoutText, std::size(kPcLayoutText));
@@ -1607,13 +1825,13 @@ void LuaFileRan(X86Context& ctx, uint8_t*) {
     const char* what;
     if (EndsWithNoCase(n, "XGraphicsOptionsMenu.sceneData")) {
         lua = GraphicsLayoutPatch();
-        what = "second and third button slots filled";
+        what = MenuHasExperimental() ? "second and third button slots filled" : "second button slot filled";
     } else if (EndsWithNoCase(n, "XLiveFeedbackMenu.sceneData")) {
         lua = PcLayoutPatch();
         what = "scroll arrows and bars placed";
     } else if (EndsWithNoCase(n, "XLiveStatusMenu.sceneData")) {
         lua = ExperimentalLayoutPatch();
-        what = "third button and bars placed";
+        what = "buttons and bars placed";
     } else if (EndsWithNoCase(n, "XOnlineMenu.sceneData")) {
         lua = kOnlinePatch;
         what = "XSN icon hidden";
@@ -1893,7 +2111,7 @@ X86_FUNC(sub_00079170) {
     // the controller the game listens to: the GUI object's +0x11CC, the one whose START was pressed on PRESS START
     if (direct) links::OpenDirectConnect(int(int8_t(*static_cast<const uint8_t*>(::kernel::HostPtr(::kernel::R32(kGui) + 0x11CC)))));
     if (graphics && item == kPcGraphicsItem) OpenMenu(ctx, kFeedbackName, "PC GRAPHICS");
-    if (graphics && item == kExperimentalItem) OpenMenu(ctx, kStatusName, "EXPERIMENTAL");
+    if (graphics && item == kExperimentalItem && MenuHasExperimental()) OpenMenu(ctx, kStatusName, "EXPERIMENTAL");
     if (experimental) ChangeSetting(ctx, menu, kExperimentalScreen, 0);
 }
 // "OnHitBButton()" (0x791E0, ret 4): the menu's B method after the back sound; on the main menu, the quit question

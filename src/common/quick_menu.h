@@ -10,13 +10,15 @@
 
 namespace links {
 
-// a setting on a page: Left and Right step it; with `confirm`, A asks that and runs `run` on yes
+// a setting on a page: Left and Right step it; with `confirm`, A asks that and runs `run` on yes; with `shown`, it is
+// on the page only while that says so
 struct QuickRow {
     std::string label;
     std::string (*value)();
     void (*step)(int dir);
     const char* confirm = nullptr;
     void (*run)() = nullptr;
+    bool (*shown)() = nullptr;
 };
 struct QuickPage {
     const char* title;

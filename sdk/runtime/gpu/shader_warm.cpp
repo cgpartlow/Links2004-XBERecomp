@@ -162,8 +162,9 @@ struct Record {
     uint64_t decode = 0;
     uint64_t program_hash = 0;  // kProgram: of the title's program, which is not in the list
     uint32_t program_tokens = 0;
-    uint32_t reserved = 0;
+    uint32_t reserved = 0;      // bit 0: the motion vector variant (kRecordMotion)
 };
+constexpr uint32_t kRecordMotion = 1;
 
 struct Job {
     Record r;
@@ -204,13 +205,14 @@ void Append(const Record& r, const void* key) {
 // the shader a recipe makes, as the renderer makes it at a draw
 std::string Source(const Job& j, const char*& profile) {
     profile = j.r.kind == kPixel ? "ps_5_0" : "vs_5_0";
-    if (j.r.kind == kPixel) return PixelHlsl(j.pixel);
+    bool motion = j.r.reserved & kRecordMotion;
+    if (j.r.kind == kPixel) return PixelHlsl(j.pixel, motion);
     std::string src;
     if (j.r.kind == kProgram) {
-        src = VertexProgramHlsl(j.program, j.r.regs, j.r.decode);
+        src = VertexProgramHlsl(j.program, j.r.regs, j.r.decode, motion);
         if (j.r.sprite) src = SpriteSizeHlsl(std::move(src));
     } else {
-        src = FixedVertexHlsl(j.r.regs, j.r.pretransformed != 0, j.r.decode, j.fixed);
+        src = FixedVertexHlsl(j.r.regs, j.r.pretransformed != 0, j.r.decode, j.fixed, motion);
     }
     src = ReversedDepthHlsl(std::move(src));
     return j.r.quad ? QuadHlsl(std::move(src)) : src;
@@ -355,18 +357,20 @@ void NoteProgram(const std::vector<uint32_t>& program) {
     g_waiting.erase(it);
 }
 
-void RecordPixel(uint64_t shader, const PixelKey& key) {
+void RecordPixel(uint64_t shader, const PixelKey& key, bool motion) {
     Record r;
     r.kind = kPixel;
+    r.reserved = motion ? kRecordMotion : 0;
     r.shader = shader;
     r.key_size = uint16_t(sizeof key);
     Record_(r, &key);
 }
 
 void RecordProgram(uint64_t shader, const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode, bool sprite,
-                   bool quad) {
+                   bool quad, bool motion) {
     Record r;
     r.kind = kProgram;
+    r.reserved = motion ? kRecordMotion : 0;
     r.shader = shader;
     r.regs = regs;
     r.decode = decode;
@@ -377,9 +381,11 @@ void RecordProgram(uint64_t shader, const std::vector<uint32_t>& program, uint16
     Record_(r, nullptr);
 }
 
-void RecordFixed(uint64_t shader, uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& key, bool quad) {
+void RecordFixed(uint64_t shader, uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& key, bool quad,
+                 bool motion) {
     Record r;
     r.kind = kFixed;
+    r.reserved = motion ? kRecordMotion : 0;
     r.shader = shader;
     r.regs = regs;
     r.decode = decode;

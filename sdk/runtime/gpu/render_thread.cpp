@@ -420,7 +420,11 @@ private:
             Batch* b;
             {
                 std::unique_lock lock(m_);
-                cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                if (queue_.empty() && !stop_) {
+                    auto idle = Clock::now();
+                    cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                    g_perf_idle_ns += Ns(idle);
+                }
                 if (queue_.empty()) break;
                 b = queue_.front();
                 queue_.pop_front();
